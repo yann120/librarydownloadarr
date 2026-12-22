@@ -1,5 +1,4 @@
 import axios from 'axios';
-import https from 'https';
 import { parseString } from 'xml2js';
 import { logger } from '../utils/logger';
 import { config } from '../config';
@@ -85,22 +84,15 @@ export interface PlexAuthResponse {
 
 export class PlexService {
   private plexUrl: string | null = null;
-  // HTTPS agent that bypasses SSL certificate validation for local Plex servers
-  // This is necessary when connecting to Plex servers with self-signed certificates
-  // or when using local IPs with plex.direct certificates
-  private httpsAgent = new https.Agent({
-    rejectUnauthorized: false
-  });
-
   constructor() {
     // Plex configuration is now set via setServerConnection() when admin configures settings
   }
 
-  // Helper to get axios config with HTTPS agent for Plex server requests
+  // Helper to get axios config with redirects disabled for Plex server requests
   private getAxiosConfig(headers?: any): any {
     return {
       headers,
-      httpsAgent: this.httpsAgent
+      maxRedirects: 0
     };
   }
 
@@ -220,35 +212,18 @@ export class PlexService {
         },
       });
 
-      logger.debug('Plex PIN response', {
-        hasAuthToken: !!response.data.authToken,
-        userData: response.data,
-      });
-
       if (response.data.authToken) {
-        let username = response.data.username || response.data.title || response.data.friendlyName;
-
-        try {
-          const userInfo = await this.getUserInfo(response.data.authToken);
-          username = userInfo.friendlyName || userInfo.friendly_name || userInfo.username || userInfo.title || username;
-          logger.debug('Fetched detailed user info', { username, userInfo });
-        } catch (error) {
-          logger.warn('Could not fetch detailed user info, using PIN data', { error });
-        }
-
-        if (!username) {
-          username = `plexuser_${response.data.id}`;
-        }
-
+        const profile = await this.getUserInfo(response.data.authToken);
+        if (!profile.uuid || !profile.username) return null;
         return {
           authToken: response.data.authToken,
           user: {
-            id: response.data.id,
-            uuid: response.data.id?.toString(),
-            email: response.data.email || '',
-            username: username,
-            title: response.data.title || username,
-            thumb: response.data.thumb || '',
+            id: profile.id,
+            uuid: profile.uuid,
+            email: profile.email || '',
+            username: profile.username,
+            title: profile.title || profile.username,
+            thumb: profile.thumb || '',
           },
         };
       }
@@ -263,6 +238,7 @@ export class PlexService {
   async getUserInfo(token: string): Promise<any> {
     try {
       const response = await axios.get('https://plex.tv/api/v2/user', {
+        maxRedirects: 0,
         headers: {
           'X-Plex-Token': token,
           Accept: 'application/json',
@@ -278,6 +254,7 @@ export class PlexService {
   async getUserServers(userToken: string): Promise<any[]> {
     try {
       const response = await axios.get('https://plex.tv/api/resources', {
+        maxRedirects: 0,
         headers: {
           'X-Plex-Token': userToken,
         },
@@ -358,7 +335,7 @@ export class PlexService {
         targetServer = accessibleServers.find(s => s.clientIdentifier === targetMachineId);
       }
 
-      if (!targetServer && accessibleServers.length > 0) {
+      if (!targetMachineId && accessibleServers.length > 0) {
         targetServer = accessibleServers[0];
       }
 
@@ -370,7 +347,8 @@ export class PlexService {
         return { serverUrl: null, accessToken: null };
       }
 
-      const isSharedServer = targetServer.owned === '0' || targetServer.owned === 0 || targetServer.owned === false;
+      const isSharedServer = !['1', 1, true].includes(targetServer.owned);
+      if (isSharedServer && !targetServer.accessToken) return { serverUrl: null, accessToken: null };
       const accessToken = isSharedServer ? targetServer.accessToken : null;
 
       logger.debug('Found target server', {
@@ -704,22 +682,17 @@ export class PlexService {
     }
   }
 
-  getDownloadUrl(partKey: string, token: string): string {
-    const baseUrl = this.plexUrl;
-    if (!baseUrl) {
-      throw new Error('Plex server URL not configured');
+  getDownloadUrl(partKey: string): string {
+    if (!this.plexUrl || !/^\/library\/parts\/\d+\/[a-zA-Z0-9._/-]+$/.test(partKey) ||
+        partKey.split('/').some(segment => segment === '..' || segment === '.')) {
+      throw new Error('Invalid Plex part path');
     }
-
-    return `${baseUrl}${partKey}?download=1&X-Plex-Token=${token}`;
+    return this.plexUrl + partKey + '?download=1';
   }
 
-  getThumbnailUrl(thumbPath: string, token: string): string {
-    const baseUrl = this.plexUrl;
-    if (!baseUrl || !thumbPath) {
-      return '';
-    }
-
-    return `${baseUrl}${thumbPath}?X-Plex-Token=${token}`;
+  getThumbnailUrl(thumbPath: string): string {
+    if (!this.plexUrl) throw new Error('Plex server not configured');
+    return this.plexUrl + thumbPath;
   }
 }
 

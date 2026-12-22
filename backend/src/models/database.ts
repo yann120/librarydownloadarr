@@ -1,3 +1,4 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
@@ -14,6 +15,8 @@ export interface User {
   createdAt: number;
   lastLogin?: number;
 }
+
+type PlexUserInput = Omit<User, 'id' | 'createdAt' | 'isAdmin'>;
 
 export interface AdminUser {
   id: string;
@@ -53,6 +56,8 @@ export class DatabaseService {
     // WAL requires shared memory files that may not work with bind mounts
     this.db.pragma('journal_mode = DELETE');
     this.initializeTables();
+    // Invalidate pre-upgrade bearer tokens stored in clear text.
+    this.db.prepare("DELETE FROM sessions WHERE token NOT LIKE 'sha256:%'").run();
     logger.info(`Database initialized at ${dbPath}`);
   }
 
@@ -183,11 +188,42 @@ export class DatabaseService {
 
   updateAdminPassword(id: string, passwordHash: string): void {
     const stmt = this.db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?');
-    stmt.run(passwordHash, id);
+    this.db.transaction(() => {
+      stmt.run(passwordHash, id);
+      this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    })();
   }
 
   // Plex user operations
-  createOrUpdatePlexUser(plexUser: Omit<User, 'id' | 'createdAt' | 'isAdmin'>): User {
+  signInPlexUser(plexUser: PlexUserInput & { plexId: string; plexToken: string }): User {
+    return this.db.transaction(() => {
+      // Old versions used the numeric PIN ID. Only a token verified during sign-in can link those rows.
+      const legacyUsers = this.db.prepare(`
+        SELECT id FROM plex_users
+        WHERE plex_token = ? AND is_admin = 0
+          AND plex_id <> '' AND plex_id NOT GLOB '*[^0-9]*'
+        ORDER BY created_at, id
+      `).all(plexUser.plexToken) as { id: string }[];
+
+      if (!this.getPlexUserByPlexId(plexUser.plexId)) {
+        const firstLegacyUser = legacyUsers.shift();
+        if (firstLegacyUser) {
+          this.db.prepare('UPDATE plex_users SET plex_id = ? WHERE id = ?')
+            .run(plexUser.plexId, firstLegacyUser.id);
+        }
+      }
+
+      const user = this.createOrUpdatePlexUser(plexUser);
+      for (const legacyUser of legacyUsers) {
+        this.db.prepare('UPDATE download_logs SET user_id = ? WHERE user_id = ?').run(user.id, legacyUser.id);
+        this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(legacyUser.id);
+        this.db.prepare('DELETE FROM plex_users WHERE id = ?').run(legacyUser.id);
+      }
+      return user;
+    }).immediate();
+  }
+
+  createOrUpdatePlexUser(plexUser: PlexUserInput): User {
     const existing = this.getPlexUserByPlexId(plexUser.plexId!);
 
     if (existing) {
@@ -236,20 +272,20 @@ export class DatabaseService {
       INSERT INTO sessions (id, user_id, token, expires_at, created_at)
       VALUES (?, ?, ?, ?, ?)
     `);
-    stmt.run(id, userId, token, expiresAt, createdAt);
+    stmt.run(id, userId, this.digest(token), expiresAt, createdAt);
 
     return { id, userId, token, expiresAt, createdAt };
   }
 
   getSessionByToken(token: string): Session | undefined {
     const stmt = this.db.prepare('SELECT * FROM sessions WHERE token = ? AND expires_at > ?');
-    const row = stmt.get(token, Date.now()) as any;
-    return row ? this.mapSession(row) : undefined;
+    const row = stmt.get(this.digest(token), Date.now()) as any;
+    return row ? this.mapSession(row, token) : undefined;
   }
 
   deleteSession(token: string): void {
     const stmt = this.db.prepare('DELETE FROM sessions WHERE token = ?');
-    stmt.run(token);
+    stmt.run(this.digest(token));
   }
 
   cleanupExpiredSessions(): void {
@@ -350,22 +386,26 @@ export class DatabaseService {
     };
   }
 
-  private mapSession(row: any): Session {
+  private mapSession(row: any, token: string): Session {
     return {
       id: row.id,
       userId: row.user_id,
-      token: row.token,
+      token,
       expiresAt: row.expires_at,
       createdAt: row.created_at,
     };
   }
 
   private generateId(): string {
-    return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    return randomUUID();
   }
 
   private generateToken(): string {
-    return `${Math.random().toString(36).substr(2)}${Math.random().toString(36).substr(2)}${Date.now().toString(36)}`;
+    return randomBytes(32).toString('hex');
+  }
+
+  private digest(token: string): string {
+    return 'sha256:' + createHash('sha256').update(token).digest('hex');
   }
 
   close(): void {

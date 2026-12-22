@@ -65,8 +65,8 @@ class ApiClient {
     return response.data;
   }
 
-  async authenticatePlexPin(pinId: number): Promise<AuthResponse> {
-    const response = await this.client.post<AuthResponse>('/auth/plex/authenticate', { pinId });
+  async authenticatePlexPin(pinId: number, state: string): Promise<AuthResponse> {
+    const response = await this.client.post<AuthResponse>('/auth/plex/authenticate', { pinId, state });
     return response.data;
   }
 
@@ -184,8 +184,7 @@ class ApiClient {
   }
 
   getThumbnailUrl(ratingKey: string, path: string): string {
-    const token = localStorage.getItem('token');
-    return `/api/media/thumb/${ratingKey}?path=${encodeURIComponent(path)}&token=${token}`;
+    return `/api/media/thumb/${ratingKey}?path=${encodeURIComponent(path)}`;
   }
 
   // Settings endpoints

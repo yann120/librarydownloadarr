@@ -48,7 +48,8 @@ COPY --from=backend-builder /app/backend/dist ./dist
 COPY --from=frontend-builder /app/frontend/dist ./public
 
 # Create data directory
-RUN mkdir -p /app/data /app/logs
+RUN mkdir -p /app/data /app/logs && chown node:node /app/data /app/logs
+USER node
 
 # Set environment variables
 ENV NODE_ENV=production

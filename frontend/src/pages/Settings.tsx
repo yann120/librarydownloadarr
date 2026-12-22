@@ -116,8 +116,8 @@ export const Settings: React.FC = () => {
       return;
     }
 
-    if (newPassword.length < 6) {
-      setPasswordMessage({ type: 'error', text: 'New password must be at least 6 characters long' });
+    if (newPassword.length < 12) {
+      setPasswordMessage({ type: 'error', text: 'New password must be at least 12 characters long' });
       setIsChangingPassword(false);
       return;
     }
@@ -130,7 +130,8 @@ export const Settings: React.FC = () => {
 
     try {
       await api.changePassword(currentPassword, newPassword);
-      setPasswordMessage({ type: 'success', text: 'Password changed successfully' });
+      localStorage.removeItem('token');
+      window.location.replace('/login');
 
       // Clear form
       setCurrentPassword('');
@@ -277,7 +278,7 @@ export const Settings: React.FC = () => {
                     className="input text-sm md:text-base"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Enter new password (min. 6 characters)"
+                    placeholder="Enter new password (min. 12 characters)"
                   />
                 </div>
 

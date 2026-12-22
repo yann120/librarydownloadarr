@@ -64,6 +64,7 @@ export interface Part {
 }
 
 export interface PlexPin {
+  state: string;
   id: number;
   code: string;
   url: string;
