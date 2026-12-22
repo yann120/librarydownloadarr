@@ -1,5 +1,7 @@
 # Multi-stage build
-FROM node:20-alpine AS backend-builder
+FROM node:24-alpine AS backend-builder
+
+RUN apk add --no-cache python3 make g++
 
 WORKDIR /app/backend
 
@@ -11,10 +13,10 @@ RUN npm ci
 COPY backend/ ./
 
 # Build backend
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 # Frontend builder stage
-FROM node:20-alpine AS frontend-builder
+FROM node:24-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
@@ -29,13 +31,15 @@ COPY frontend/ ./
 RUN npm run build
 
 # Production stage
-FROM node:20-alpine
+FROM node:24-alpine
+
+RUN apk upgrade --no-cache && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 WORKDIR /app
 
-# Install production dependencies for backend
-COPY backend/package*.json ./
-RUN npm ci --production
+# Reuse native modules compiled for the same Node and Alpine version
+COPY --from=backend-builder /app/backend/package*.json ./
+COPY --from=backend-builder /app/backend/node_modules ./node_modules
 
 # Copy built backend
 COPY --from=backend-builder /app/backend/dist ./dist

@@ -468,7 +468,7 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       // Get file size from response headers (works for all media types)
       const fileSize = response.headers['content-length']
-        ? parseInt(response.headers['content-length'], 10)
+        ? parseInt(String(response.headers['content-length']), 10)
         : undefined;
 
       // Log the download with formatted title including library name and actual file size
@@ -483,7 +483,7 @@ export const createMediaRouter = (db: DatabaseService) => {
       // Set headers for download
       const filename = metadata.Media?.[0]?.Part?.[0]?.file.split('/').pop() || 'download';
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      res.setHeader('Content-Type', response.headers['content-type'] || 'application/octet-stream');
+      res.setHeader('Content-Type', String(response.headers['content-type'] || 'application/octet-stream'));
       if (fileSize) {
         res.setHeader('Content-Length', fileSize.toString());
       }
@@ -876,9 +876,9 @@ export const createMediaRouter = (db: DatabaseService) => {
         httpsAgent: httpsAgent,
       });
 
-      res.setHeader('Content-Type', response.headers['content-type'] || 'image/jpeg');
+      res.setHeader('Content-Type', String(response.headers['content-type'] || 'image/jpeg'));
       if (response.headers['content-length']) {
-        res.setHeader('Content-Length', response.headers['content-length']);
+        res.setHeader('Content-Length', String(response.headers['content-length']));
       }
 
       response.data.pipe(res);
