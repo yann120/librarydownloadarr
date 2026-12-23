@@ -66,27 +66,6 @@ export const Transcodes: React.FC = () => {
     }
   };
 
-  const handleDownload = async (job: TranscodeJob) => {
-    const url = api.getTranscodeJobDownloadUrl(job.id);
-
-    const res = await fetch(url);
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      alert(body.error || `Download failed (${res.status})`);
-      return;
-    }
-
-    const blob = await res.blob();
-    const blobUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = job.filename || 'download.mp4';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(blobUrl);
-  };
-
   const formatFileSize = (bytes?: number): string => {
     if (!bytes) return '-';
     const k = 1024;
@@ -252,13 +231,14 @@ export const Transcodes: React.FC = () => {
         </div>
         <div className="flex items-center gap-2 flex-shrink-0">
           {job.status === 'completed' && (
-            <button
-              onClick={() => handleDownload(job)}
+            <a
+              href={api.getTranscodeJobDownloadUrl(job.id)}
+              download={job.filename || 'download.mp4'}
               className="btn-primary px-4 py-2 text-sm flex items-center gap-2"
             >
               <span>⬇️</span>
               Download
-            </button>
+            </a>
           )}
           {job.status === 'pending' && user?.isAdmin && index != null && totalPending != null && (
             <div className="flex flex-col gap-1">

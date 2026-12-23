@@ -23,7 +23,7 @@ Object.defineProperty(window, 'localStorage', { value: localStorageMock });
 
 // Mock window.location
 Object.defineProperty(window, 'location', {
-  value: { href: '/', assign: vi.fn(), replace: vi.fn() },
+  value: { href: 'http://localhost/', assign: vi.fn(), replace: vi.fn() },
   writable: true,
 });
 
