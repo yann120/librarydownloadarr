@@ -19,8 +19,15 @@ LibraryDownloadarr is a modern, self-hosted web application that provides a beau
 - 📱 **Progressive Web App** - Installable on mobile devices with a native-like experience
 - 🎨 **Modern Interface** - Beautiful, responsive design that works on all devices
 - 🔍 **Smart Search** - Search across all accessible libraries with relevance-based results
-- 📊 **Admin Dashboard** - Download history, logs, and settings management
+- 📊 **Admin Dashboard** - Download history, logs, user management, and settings
 - 🚀 **Easy Setup** - Initial setup wizard with guided configuration
+- 🎥 **Resolution Selection** - Choose download quality or transcode to lower resolutions
+- ⚙️ **Transcode Queue** - Queue transcodes and download when ready (files kept for 7 days after last download)
+- 🖥️ **Hardware Encoding** - GPU-accelerated transcoding (Intel QSV, AMD/Intel VAAPI)
+- 📦 **Bulk Downloads** - Download entire seasons or albums as ZIP files
+- 👥 **User Management** - Admin can manage users and grant admin privileges
+- 📁 **Direct File Access** - Optional path mappings for faster transcoding
+- ❓ **Built-in Help** - Guide for users on how to use the app and play downloaded files
 
 ---
 
@@ -66,36 +73,74 @@ Before installing, ensure you have:
 The container runs as UID and GID `1000`. Run the following in the directory where you will run Docker Compose or Docker Run:
 
 ```bash
-mkdir -p data logs
-sudo chown -R 1000:1000 data logs
+mkdir -p data logs transcode
+sudo chown -R 1000:1000 data logs transcode
 ```
 
 For an existing installation, stop the container and back up the mounted data before running these commands. Use the actual host mount paths if they differ. Start the new image and check `/api/health`. Restarting after the upgrade requires users to sign in again.
 
 A Plex account recovers its old download history on sign-in when Plex returns the same access token stored for that account. If Plex has rotated the token, previous entries remain visible in the administrator's download history.
 
+### Testing the Jason migration
+
+Build this branch locally with `docker build -t lda:jason-preview .`. The published
+`latest` tag follows main. Use an isolated copy of the stopped SQLite database,
+separate logs and an empty transcode directory. Bind the preview to localhost on
+a different port, mount media read-only and keep production workers disconnected.
+A copied queue may resume automatically. Finish pending jobs before copying.
+
+Keep local admin login enabled on the isolated instance. Verify the local account
+before testing Plex login. Older Jason versions used numeric PIN IDs. The new
+login checks the Plex profile UUID. An old Plex administrator must be verified
+and granted admin access again from the local account. Test that login in a
+second browser before disabling password login. Verify history, file downloads,
+ZIPs and a queued conversion with a shared Plex account.
+
+For GPU testing, pass /dev/dri and its actual supplementary group IDs. Check
+write access to /app/transcode and read access to /dev/dri/renderD128 as UID
+1000. Force the intended encoder for a test job and verify the resulting video
+and audio. Auto mode may fall back to software. For rollback, stop the preview
+and start the old image with the original volumes.
+
 ### Method 1: Docker Compose (Recommended)
 
 This is the easiest method for most users. Create a `docker-compose.yml` file:
 
 ```yaml
-version: '3.8'
-
 services:
   librarydownloadarr:
-    image: ghcr.io/kikootwo/librarydownloadarr:latest
+    image: ghcr.io/yann120/librarydownloadarr:latest
     container_name: librarydownloadarr
     restart: unless-stopped
     ports:
       - "5069:5069"
     environment:
+      # Server configuration
       - PORT=5069
       - LOG_LEVEL=info
       - DATABASE_PATH=/app/data/librarydownloadarr.db
       - TZ=America/New_York  # Change to your timezone
+
+      # Security settings (recommended for production)
+      # - CORS_ORIGIN=https://library.yourdomain.com  # Set to your domain
+      # - ADMIN_LOGIN_ENABLED=false  # Disable after promoting a Plex user to admin
+
+      # Transcoding configuration
+      - TRANSCODE_DIR=/app/transcode
+      - MAX_CONCURRENT_TRANSCODES=2
+      - HARDWARE_ENCODING=auto  # auto, vaapi, qsv, or software
     volumes:
-      - ./data:/app/data      # Database and application data
-      - ./logs:/app/logs      # Application logs
+      - ./data:/app/data           # Database and application data
+      - ./logs:/app/logs           # Application logs
+      - ./transcode:/app/transcode # Transcoded files (use fast storage)
+      # Optional: Mount media for direct file access (faster transcoding)
+      # - /path/to/your/media:/mnt/media:ro
+    # Optional on Linux. Use the actual GIDs from stat -c '%g' /dev/dri/*.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "993"
     networks:
       - librarydownloadarr
 
@@ -125,9 +170,16 @@ docker run -d \
   -e LOG_LEVEL=info \
   -e DATABASE_PATH=/app/data/librarydownloadarr.db \
   -e TZ=America/New_York \
+  -e TRANSCODE_DIR=/app/transcode \
+  -e MAX_CONCURRENT_TRANSCODES=2 \
+  -e HARDWARE_ENCODING=auto \
+  --device /dev/dri:/dev/dri \
+  --group-add 44 \
+  --group-add 993 \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/logs:/app/logs \
-  ghcr.io/kikootwo/librarydownloadarr:latest
+  -v $(pwd)/transcode:/app/transcode \
+  ghcr.io/yann120/librarydownloadarr:latest
 ```
 
 ### Method 3: Build from Source
@@ -136,7 +188,7 @@ If you want to build the image yourself:
 
 ```bash
 # Clone the repository
-git clone https://github.com/kikootwo/LibraryDownloadarr.git
+git clone https://github.com/yann120/librarydownloadarr.git
 cd LibraryDownloadarr
 
 # Build and start with Docker Compose
@@ -153,14 +205,20 @@ Customize your deployment with environment variables:
 | `LOG_LEVEL` | Logging verbosity | `info` | `debug`, `warn`, `error` |
 | `DATABASE_PATH` | SQLite database location | `/app/data/librarydownloadarr.db` | `/data/db.sqlite` |
 | `TZ` | Timezone for logs and dates | `America/New_York` | `Europe/London`, `Asia/Tokyo` |
-| `SECURE_COOKIES` | Require HTTPS for the thumbnail authentication cookie | `false` | `true` |
+| `TRANSCODE_DIR` | Directory for transcoded files | `/app/transcode` | `/mnt/fast-storage/transcode` |
+| `MAX_CONCURRENT_TRANSCODES` | Max simultaneous transcodes | `2` | `1`, `4` |
+| `HARDWARE_ENCODING` | GPU encoding mode | `auto` | `vaapi`, `qsv`, `software` |
+| `CORS_ORIGIN` | Allowed CORS origin | (same-origin) | `https://library.example.com` |
+| `ADMIN_LOGIN_ENABLED` | Enable admin password login | `true` | `false` (Plex OAuth only) |
+| `PLEX_ALLOWED_ORIGINS` | Comma-separated Plex origins permitted for setup and testing. The saved server remains available. Supply a fresh token when switching servers. | `http://plex:32400,http://localhost:32400` | `http://192.168.1.10:32400` |
+| `SECURE_COOKIES` | Require HTTPS for the thumbnail and download authentication cookie | `false` | `true` |
 
 ### Initial Setup
 
 1. **Navigate to your LibraryDownloadarr instance** (e.g., `http://localhost:5069`)
 
 2. **Create Admin Account** (First-time only):
-   - Choose a username and secure password
+   - Choose a username and secure password (12+ characters with uppercase, lowercase, and numbers)
    - This account has full administrative access
 
 3. **Configure Plex Connection** (Settings page):
@@ -170,9 +228,20 @@ Customize your deployment with environment variables:
    - Click **Test Connection** to verify
    - Server details (Machine ID and Name) are fetched automatically
 
-4. **Start Using**:
+4. **Optional: Configure Path Mappings** (Settings page):
+   - If you mount your media directories into the container, configure path mappings
+   - This allows direct file access during transcoding (much faster than downloading via Plex API)
+   - Example: Plex path `/media/Movies` → Container path `/mnt/media/Movies`
+
+5. **Start Using**:
    - Admin can log in with username/password
    - Users sign in with their Plex accounts via OAuth
+
+6. **Recommended: Secure for Production**:
+   - Log in with your Plex account (via OAuth)
+   - Go to **Users** page and promote your Plex user to admin
+   - Set `ADMIN_LOGIN_ENABLED=false` in docker-compose to disable password login
+   - This way, only Plex OAuth is available (more secure, supports 2FA)
 
 ### Reverse Proxy Setup (Production)
 
@@ -203,7 +272,7 @@ server {
 ```yaml
 services:
   librarydownloadarr:
-    image: ghcr.io/kikootwo/librarydownloadarr:latest
+    image: ghcr.io/yann120/librarydownloadarr:latest
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.librarydownloadarr.rule=Host(`downloads.yourdomain.com`)"
@@ -248,8 +317,42 @@ LibraryDownloadarr uses a dual authentication system:
 1. **User browses libraries** available to their Plex account
 2. **Search or browse** for desired media
 3. **Click download** on a movie, episode, or track
-4. **File streams through LibraryDownloadarr** to the user's browser
-5. **Download recorded** in history (visible to admins)
+4. **Choose resolution** - original quality or transcode to a lower resolution
+5. **File downloads** directly to browser (original) or queued for transcoding
+6. **Download recorded** in history (visible to admins)
+
+### Transcode Queue System
+
+LibraryDownloadarr includes a powerful transcode queue for downloading media at different resolutions:
+
+**How it works:**
+1. **Select a resolution** when downloading video content (e.g., 720p, 480p)
+2. **Non-original resolutions** are queued for transcoding using ffmpeg
+3. **Navigate to the Transcodes page** to monitor progress
+4. **Download when ready** - completed files are kept for 7 days after the last download
+5. **Queue is shared** - if another user already transcoded the same file at the same resolution, you can download it immediately
+
+**Features:**
+- 📊 **Real-time progress** - Watch transcoding progress in the UI
+- ⏱️ **Smart retention** - Files are kept for 7 days after each download (popular files stay longer)
+- 👥 **Shared transcodes** - See and download transcodes from other users
+- 🔄 **Queue management** - Cancel pending or in-progress transcodes
+- 📱 **H.264 output** - Maximum compatibility with all devices (Main profile, Level 4.0)
+
+**Transcode Settings:**
+- Video: H.264 (hardware accelerated when available, falls back to libx264)
+- Audio: AAC, 128kbps stereo
+- Container: MP4 with faststart for web streaming
+- Max 2 concurrent transcodes by default (configurable)
+
+**Hardware Encoding:**
+- **Auto-detection**: Set `HARDWARE_ENCODING=auto` to automatically detect available GPU
+- **Intel VAAPI**: Works with Intel integrated graphics (recommended for most users)
+- **Intel QSV**: Quick Sync Video for newer Intel CPUs
+- **AMD VAAPI**: Works with AMD GPUs
+- **Software fallback**: If no GPU is available, uses CPU encoding (slower)
+
+To enable hardware encoding, ensure `/dev/dri` is passed to the container and the correct group IDs are added (see docker-compose example).
 
 ### Data Storage
 
@@ -259,17 +362,20 @@ LibraryDownloadarr uses a dual authentication system:
 
 ### System Requirements
 
-**Minimal:**
+**Minimal (downloads only):**
 - CPU: 1 core
 - RAM: 512 MB
 - Storage: 100 MB (plus space for logs and database)
 - Network: Access to Plex server
 
-**Recommended:**
-- CPU: 2+ cores (for concurrent downloads)
-- RAM: 1 GB
-- Storage: 1 GB
+**Recommended (with transcoding):**
+- CPU: 4+ cores (transcoding is CPU-intensive)
+- RAM: 2 GB
+- Storage: 50+ GB for transcode cache (files kept for 7 days after last download)
 - Network: Good bandwidth between LibraryDownloadarr and Plex server
+- Fast storage (SSD) for transcode directory improves performance
+
+**Note:** ffmpeg is included in the Docker image. No additional installation required.
 
 ---
 
@@ -292,7 +398,7 @@ Found a bug or have a feature request?
 
 1. **Fork the repository**
    ```bash
-   git fork https://github.com/kikootwo/LibraryDownloadarr.git
+   git fork https://github.com/yann120/librarydownloadarr.git
    ```
 
 2. **Create a feature branch**
@@ -335,7 +441,7 @@ For local development:
 
 ```bash
 # Clone repository
-git clone https://github.com/kikootwo/LibraryDownloadarr.git
+git clone https://github.com/yann120/librarydownloadarr.git
 cd LibraryDownloadarr
 
 # Backend (runs on port 5069)
@@ -405,13 +511,35 @@ npm run dev
 4. Try pulling latest image: `docker-compose pull`
 5. Clean rebuild: `docker-compose down && docker-compose up -d --build`
 
+### Transcode stuck at 0% or not progressing
+
+**Symptoms**: Transcode job shows 0% and never updates
+
+**Solutions**:
+1. Check container logs for ffmpeg errors: `docker logs librarydownloadarr | grep -i ffmpeg`
+2. Verify the transcode directory is writable: `docker exec librarydownloadarr ls -la /app/transcode`
+3. Ensure enough disk space for transcoded files
+4. Check if ffmpeg is running: `docker exec librarydownloadarr ps aux | grep ffmpeg`
+5. For large files, transcoding can take time - check CPU usage to confirm it's working
+
+### Transcode files not appearing / download fails
+
+**Symptoms**: Completed transcode can't be downloaded
+
+**Solutions**:
+1. Verify transcode directory is properly mounted in docker-compose.yml
+2. Check file permissions on the transcode volume
+3. Ensure the transcode hasn't expired (files are deleted 7 days after last download)
+4. Check logs for any error messages during transcode completion
+
 ---
 
 ## Security Considerations
 
 **Production Deployment Checklist:**
 - ✅ Use HTTPS via reverse proxy (nginx, Traefik, Caddy)
-- ✅ Set strong admin password during initial setup
+- ✅ Set strong admin password during initial setup (12+ chars with complexity)
+- ✅ Promote a Plex user to admin and disable password login (`ADMIN_LOGIN_ENABLED=false`)
 - ✅ Configure proper Plex server URL (not public if on local network)
 - ✅ Keep Plex token secure (never commit to version control)
 - ✅ Regularly update to latest Docker image
@@ -420,18 +548,23 @@ npm run dev
 - ✅ Implement rate limiting at reverse proxy level
 
 **Built-in Security Features:**
-- Session-based authentication with 24-hour expiration
+- Session-based authentication with secure token generation (256-bit entropy)
 - Machine ID validation prevents unauthorized server access
-- Rate limiting on API endpoints
+- Brute force protection with IP-based lockout (persists across restarts)
+- Strong password requirements (12+ characters with complexity)
+- Session invalidation on password change
+- Content Security Policy (CSP) headers enabled
+- Path traversal protection on file operations
 - User permissions inherited from Plex
-- All operations logged for audit trails
-- CORS protection enabled
+- Audit logging for security-sensitive actions (login, password changes, admin changes)
+- CORS protection (configurable, defaults to same-origin only)
+- Option to disable admin password login for Plex OAuth-only authentication
 
 ---
 
 ## Support & Community
 
-- 💬 **Issues**: [GitHub Issues](https://github.com/kikootwo/LibraryDownloadarr/issues)
+- 💬 **Issues**: [GitHub Issues](https://github.com/yann120/librarydownloadarr/issues)
 - 🐛 **Bug Reports**: Use the issue template on GitHub
 - 💡 **Feature Requests**: Open an issue with the "enhancement" label
 

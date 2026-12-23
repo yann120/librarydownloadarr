@@ -11,11 +11,46 @@ services:
       - LOG_LEVEL=debug
       # Database path (persisted to volume)
       - DATABASE_PATH=/app/data/librarydownloadarr.db
+
+      # Set your Plex server origin before first setup or when changing servers.
+      # - PLEX_ALLOWED_ORIGINS=http://192.168.1.10:32400
+      # Security settings
+      # CORS origin - set to your domain in production (e.g., https://library.yourdomain.com)
+      # Leave empty to only allow same-origin requests (most secure)
+      # - CORS_ORIGIN=https://library.yourdomain.com
+      # Admin login - set to 'false' to disable admin password login (Plex OAuth only)
+      # Recommended for production: disable after setting up a Plex user as admin
+      # - ADMIN_LOGIN_ENABLED=false
+
+      # Transcode directory (for transcoded files, cached for 1 week)
+      # IMPORTANT: Mount a fast drive for better transcoding performance
+      - TRANSCODE_DIR=/app/transcode
+      # Maximum number of concurrent transcodes (default: 2)
+      - MAX_CONCURRENT_TRANSCODES=2
+      # Hardware encoding: auto (detect), vaapi, qsv, or software (disable)
+      - HARDWARE_ENCODING=auto
       # Timezone configuration (set to your local timezone)
       - TZ=America/New_York
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      # Mount your transcode directory - use a fast drive for best performance
+      # Files are kept for 1 week after transcoding completes
+      # Example: /mnt/SSD/transcode:/app/transcode
+      - ./transcode:/app/transcode
+      # Optional: Mount your media directories for direct file access during transcoding
+      # This avoids downloading via Plex API and significantly speeds up transcoding
+      # Configure path mappings in Settings to map Plex paths to container paths
+      # Example: If Plex sees files at /media/Movies, mount that same path:
+      # - /path/to/your/media:/mnt/media:ro
+      # Then in Settings, add a path mapping: /media → /mnt/media
+    # GPU access for hardware encoding (Intel QSV / AMD VAAPI)
+    # Enable on Linux with the GIDs reported by stat -c '%g' /dev/dri/*.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "993"
     networks:
       - librarydownloadarr
 

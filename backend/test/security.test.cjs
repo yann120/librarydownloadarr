@@ -87,10 +87,15 @@ test('Plex authentication and protected downloads', async t => {
       plexId: '104', username: 'old name', email: '', plexToken: 'shared',
     });
     db.logDownload(remaining.id, 'Recovered film', '4');
+    const job = db.createTranscodeJob({
+      userId: remaining.id, ratingKey: '4', resolutionId: '720p',
+      mediaTitle: 'Recovered film', filename: 'film.mp4',
+    });
     const nextPin = await (await post('plex/pin', {})).json();
     const nextResponse = await post('plex/authenticate', { pinId: nextPin.id, state: nextPin.state });
     assert.equal(nextResponse.status, 200);
     assert.equal((await nextResponse.json()).user.id, user.id);
+    assert.equal(db.getTranscodeJob(job.id).userId, user.id);
     assert.deepEqual(db.getDownloadHistory(user.id).map(row => row.media_title).sort(),
       ['Previous episode', 'Previous film', 'Recovered film']);
   });
@@ -117,12 +122,12 @@ test('Plex authentication and protected downloads', async t => {
     assert.equal((await get('/auth/me')).status, 401);
   });
   await t.test('changing password revokes all admin sessions', async () => {
-    const credentials = { username: 'admin', password: 'test-password-123' };
+    const credentials = { username: 'admin', password: 'Test-password-123' };
     const first = await (await post('setup', credentials)).json();
     const second = await (await post('login', credentials)).json();
     assert.ok(first.token && second.token);
     assert.equal((await post('change-password', {
-      currentPassword: credentials.password, newPassword: 'new-test-password',
+      currentPassword: credentials.password, newPassword: 'New-test-password1',
     }, first.token)).status, 200);
     assert.equal(db.getSessionByToken(first.token), undefined);
     assert.equal(db.getSessionByToken(second.token), undefined);

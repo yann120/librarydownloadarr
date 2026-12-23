@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [backend, frontend]
+        project: [backend, frontend, worker]
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -33,9 +33,9 @@ jobs:
           cache: npm
           cache-dependency-path: ${{ matrix.project }}/package-lock.json
       - run: npm ci --no-audit
-      - if: matrix.project == 'frontend'
+      - if: matrix.project != 'backend'
         run: npm run build
-      - if: matrix.project == 'backend'
+      - if: matrix.project != 'worker'
         run: npm test
       - run: npm audit --audit-level=high
 
@@ -80,6 +80,8 @@ jobs:
           docker run -d --name smoke -p 127.0.0.1:5069:5069 "$IMAGE"
           trap 'docker logs smoke && docker rm -f smoke' EXIT
           test "$(docker exec smoke id -u)" != 0
+          docker exec smoke ffmpeg -version
+          docker exec smoke test -w /app/transcode
           curl --retry 12 --retry-all-errors --retry-delay 2 --max-time 5 -fsS http://127.0.0.1:5069/api/health |
             jq -e '.status == "ok"'
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

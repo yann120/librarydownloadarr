@@ -20,7 +20,10 @@ export const createAuthMiddleware = (db: DatabaseService) => {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
       const authHeader = req.headers.authorization;
-      const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
+      const isFileRequest = req.method === 'GET' &&
+        (/^\/thumb\/\d+$/.test(req.path) || req.path.endsWith('/download'));
+      const cookie = isFileRequest && req.headers.cookie?.match(/(?:^|;\s*)lda_file=([a-f0-9]{64})(?:;|$)/);
+      const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : cookie && cookie[1];
 
       if (!token) {
         return res.status(401).json({ error: 'No token provided' });

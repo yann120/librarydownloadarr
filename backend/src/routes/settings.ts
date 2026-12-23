@@ -1,6 +1,9 @@
+import { allowedPlexOrigin } from '../utils/plexOrigin';
 import { Router } from 'express';
+import crypto from 'crypto';
 import { DatabaseService } from '../models/database';
 import { plexService } from '../services/plexService';
+import { transcodeManager } from '../services/transcodeManager';
 import { logger } from '../utils/logger';
 import { AuthRequest, createAuthMiddleware, createAdminMiddleware } from '../middleware/auth';
 
@@ -16,6 +19,14 @@ export const createSettingsRouter = (db: DatabaseService) => {
       const plexToken = db.getSetting('plex_token') || '';
       const plexMachineId = db.getSetting('plex_machine_id') || '';
       const plexServerName = db.getSetting('plex_server_name') || '';
+      const pathMappingsJson = db.getSetting('path_mappings') || '[]';
+
+      let pathMappings: Array<{ plexPath: string; localPath: string }> = [];
+      try {
+        pathMappings = JSON.parse(pathMappingsJson);
+      } catch {
+        pathMappings = [];
+      }
 
       return res.json({
         settings: {
@@ -23,6 +34,8 @@ export const createSettingsRouter = (db: DatabaseService) => {
           hasPlexToken: !!plexToken,
           plexMachineId,
           plexServerName,
+          pathMappings,
+          maxConcurrentTranscodes: transcodeManager.getMaxConcurrent(),
         },
       });
     } catch (error) {
@@ -34,18 +47,48 @@ export const createSettingsRouter = (db: DatabaseService) => {
   // Update settings (admin only)
   router.put('/', authMiddleware, adminMiddleware, async (req: AuthRequest, res) => {
     try {
-      const { plexUrl, plexToken } = req.body;
+      const { plexUrl, plexToken, pathMappings, maxConcurrentTranscodes } = req.body;
 
-      if (plexUrl) {
-        db.setSetting('plex_url', plexUrl);
+      const savedUrl = db.getSetting('plex_url');
+      const origin = allowedPlexOrigin(plexUrl || savedUrl, savedUrl);
+      if (plexUrl && !origin) {
+        return res.status(400).json({ error: 'Configure this server in PLEX_ALLOWED_ORIGINS first' });
+      }
+      if (savedUrl && origin && origin !== allowedPlexOrigin(savedUrl, savedUrl) && !plexToken) {
+        return res.status(400).json({ error: 'Enter the Plex token for the new server' });
+      }
+
+      // Handle max concurrent transcodes
+      if (maxConcurrentTranscodes !== undefined) {
+        const val = parseInt(maxConcurrentTranscodes, 10);
+        if (isNaN(val) || val < 1 || val > 10) {
+          return res.status(400).json({ error: 'Max concurrent transcodes must be between 1 and 10' });
+        }
+        db.setSetting('max_concurrent_transcodes', String(val));
+        transcodeManager.setMaxConcurrent(val);
+        logger.info('Max concurrent transcodes updated', { value: val });
+      }
+
+      if (plexUrl && origin) {
+        db.setSetting('plex_url', origin);
       }
       if (plexToken) {
         db.setSetting('plex_token', plexToken);
       }
+      if (pathMappings !== undefined) {
+        // Validate path mappings format
+        if (Array.isArray(pathMappings)) {
+          const validMappings = pathMappings.filter(
+            (m: any) => m && typeof m.plexPath === 'string' && typeof m.localPath === 'string'
+          );
+          db.setSetting('path_mappings', JSON.stringify(validMappings));
+          logger.info('Path mappings updated', { count: validMappings.length });
+        }
+      }
 
       // Update Plex service connection and auto-fetch server identity
       if (plexUrl || plexToken) {
-        const url = plexUrl || db.getSetting('plex_url') || '';
+        const url = origin;
         const token = plexToken || db.getSetting('plex_token') || '';
 
         if (url && token) {
@@ -85,17 +128,90 @@ export const createSettingsRouter = (db: DatabaseService) => {
     try {
       const { plexUrl, plexToken } = req.body;
 
-      // If URL and token provided in request, test those; otherwise test saved settings
-      if (plexUrl && plexToken) {
-        const isConnected = await plexService.testConnectionWithCredentials(plexUrl, plexToken);
-        return res.json({ connected: isConnected });
-      } else {
-        const isConnected = await plexService.testConnection();
-        return res.json({ connected: isConnected });
-      }
+      const savedUrl = db.getSetting('plex_url');
+      const origin = allowedPlexOrigin(plexUrl || savedUrl, savedUrl);
+      if (!origin) return res.status(400).json({ connected: false, error: 'Check PLEX_ALLOWED_ORIGINS' });
+      const sameServer = origin === allowedPlexOrigin(savedUrl, savedUrl);
+      const token = plexToken || (sameServer && db.getSetting('plex_token'));
+      if (!token) return res.status(400).json({ connected: false, error: 'Plex token required' });
+      const connected = await plexService.testConnectionWithCredentials(origin, token);
+      return res.json({ connected });
     } catch (error) {
       logger.error('Connection test failed', { error });
       return res.status(500).json({ error: 'Connection test failed', connected: false });
+    }
+  });
+
+  // Worker management endpoints
+
+  // GET /api/settings/workers - List workers (admin only)
+  router.get('/workers', authMiddleware, adminMiddleware, (_req: AuthRequest, res) => {
+    try {
+      const workers = db.getWorkers();
+      const hasWorkerKey = !!db.getSetting('worker_api_key');
+      return res.json({ workers, hasWorkerKey });
+    } catch (error) {
+      logger.error('Failed to get workers', { error });
+      return res.status(500).json({ error: 'Failed to get workers' });
+    }
+  });
+
+  // DELETE /api/settings/workers/:id - Remove worker (admin only)
+  router.delete('/workers/:id', authMiddleware, adminMiddleware, (req: AuthRequest, res) => {
+    try {
+      const { id } = req.params;
+      const deleted = db.deleteWorker(id);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Worker not found' });
+      }
+      logger.info('Worker removed by admin', { workerId: id });
+      db.logAuditEvent('worker_removed', req.user?.id, req.user?.username, req.ip, { workerId: id });
+      return res.json({ message: 'Worker removed' });
+    } catch (error) {
+      logger.error('Failed to remove worker', { error });
+      return res.status(500).json({ error: 'Failed to remove worker' });
+    }
+  });
+
+  // GET /api/settings/banned-ips - List banned IPs (admin only)
+  router.get('/banned-ips', authMiddleware, adminMiddleware, (_req: AuthRequest, res) => {
+    try {
+      const bannedIps = db.getBannedIps();
+      return res.json({ bannedIps });
+    } catch (error) {
+      logger.error('Failed to get banned IPs', { error });
+      return res.status(500).json({ error: 'Failed to get banned IPs' });
+    }
+  });
+
+  // DELETE /api/settings/banned-ips/:ip - Unban an IP (admin only)
+  router.delete('/banned-ips/:ip', authMiddleware, adminMiddleware, (req: AuthRequest, res) => {
+    try {
+      const { ip } = req.params;
+      const success = db.unbanIp(decodeURIComponent(ip));
+      if (!success) {
+        return res.status(404).json({ error: 'IP not found in ban list' });
+      }
+      logger.info('IP unbanned by admin', { ip: decodeURIComponent(ip), adminUser: req.user?.username });
+      db.logAuditEvent('IP_UNBANNED', req.user?.id, req.user?.username, req.ip, { unbannedIp: decodeURIComponent(ip) });
+      return res.json({ message: 'IP unbanned successfully' });
+    } catch (error) {
+      logger.error('Failed to unban IP', { error });
+      return res.status(500).json({ error: 'Failed to unban IP' });
+    }
+  });
+
+  // POST /api/settings/workers/generate-key - Generate new API key (admin only)
+  router.post('/workers/generate-key', authMiddleware, adminMiddleware, (req: AuthRequest, res) => {
+    try {
+      const key = crypto.randomBytes(32).toString('hex');
+      db.setSetting('worker_api_key', key);
+      logger.info('Worker API key generated by admin');
+      db.logAuditEvent('worker_key_generated', req.user?.id, req.user?.username, req.ip);
+      return res.json({ key });
+    } catch (error) {
+      logger.error('Failed to generate worker API key', { error });
+      return res.status(500).json({ error: 'Failed to generate worker API key' });
     }
   });
 

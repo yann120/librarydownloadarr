@@ -1,13 +1,66 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import { DatabaseService } from '../models/database';
-import { plexService } from '../services/plexService';
+import { plexService, getAvailableResolutions } from '../services/plexService';
+import { transcodeManager } from '../services/transcodeManager';
 import { logger } from '../utils/logger';
 import { AuthRequest, createAuthMiddleware } from '../middleware/auth';
 import axios from 'axios';
 import path from 'path';
 import { createZipStream, ZipFileEntry } from '../utils/zipUtils';
 
+// Validate that a ratingKey is a numeric string (Plex uses integer IDs)
+function isValidRatingKey(key: string): boolean {
+  return /^\d+$/.test(key);
+}
+
+// In-memory cache for hub responses (avoids hammering Plex's slow /hubs endpoint)
+interface CacheEntry {
+  data: any;
+  expiresAt: number;
+}
+const hubCache = new Map<string, CacheEntry>();
+const HUB_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_HUBS = 10; // Cap the number of hub rows returned
+
+function getHubCacheKey(token: string): string {
+  // Hash the token so we don't store raw tokens in memory
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+}
+
+function getCachedHubs(token: string): any | null {
+  const key = getHubCacheKey(token);
+  const entry = hubCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    hubCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedHubs(token: string, data: any): void {
+  const key = getHubCacheKey(token);
+  hubCache.set(key, { data, expiresAt: Date.now() + HUB_CACHE_TTL_MS });
+  // Evict stale entries periodically (keep cache from growing unbounded)
+  if (hubCache.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of hubCache) {
+      if (now > v.expiresAt) hubCache.delete(k);
+    }
+  }
+}
+
 const downloadDisabled = (value: unknown) => ['false', '0'].includes(String(value).toLowerCase());
+
+// Build a Content-Disposition header value safe for non-ASCII filenames (RFC 5987)
+const buildContentDisposition = (filename: string): string => {
+  // ASCII-only fallback: replace non-ASCII chars with underscores
+  const asciiFallback = filename.replace(/[^\x20-\x7E]/g, '_');
+  // UTF-8 encoded version for modern browsers
+  const utf8Encoded = encodeURIComponent(filename).replace(/'/g, '%27');
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+};
 
 export const createMediaRouter = (db: DatabaseService) => {
   const router = Router();
@@ -18,6 +71,15 @@ export const createMediaRouter = (db: DatabaseService) => {
       return next();
     });
   }
+
+  // Validate ratingKey params to prevent injection
+  router.param('ratingKey', (_req, res, next, value) => {
+    if (!isValidRatingKey(value)) {
+      res.status(400).json({ error: 'Invalid rating key' });
+      return;
+    }
+    next();
+  });
 
   // Helper function to format media title for download logs
   const formatMediaTitle = (metadata: any, libraryTitle?: string): string => {
@@ -260,10 +322,113 @@ export const createMediaRouter = (db: DatabaseService) => {
         query: req.query.q,
         userId: req.user?.id
       });
-      return res.status(500).json({
-        error: 'Search failed',
-        details: error.message
-      });
+      logger.error('Search failed', { error: error instanceof Error ? error.message : error });
+      return res.status(500).json({ error: 'Search failed' });
+    }
+  });
+
+  // Get personalized hub rows (Plex-style home page)
+  router.get('/hubs', authMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const count = req.query.count ? parseInt(req.query.count as string) : 12;
+      const { token, serverUrl, error } = getUserCredentials(req);
+
+      if (error) {
+        return res.status(403).json({ error });
+      }
+
+      if (!token || !serverUrl) {
+        return res.status(500).json({ error: 'Plex server not configured' });
+      }
+
+      // Check cache first (avoids repeated slow Plex /hubs calls)
+      const cached = getCachedHubs(token);
+      if (cached) {
+        return res.json(cached);
+      }
+
+      plexService.setServerConnection(serverUrl, token);
+
+      let hubs: Array<{ title: string; hubIdentifier: string; type: string; items: any[]; more: boolean }> = [];
+
+      try {
+        // Try the Plex /hubs endpoint first (returns personalized rows)
+        const plexHubs = await plexService.getHubs(token, count);
+
+        if (plexHubs.length > 0) {
+          hubs = plexHubs.map(hub => ({
+            title: hub.title,
+            hubIdentifier: hub.hubIdentifier,
+            type: hub.type,
+            items: hub.Metadata,
+            more: hub.more,
+          }));
+        }
+      } catch (hubError: any) {
+        logger.warn('Plex /hubs endpoint failed, falling back to manual assembly', {
+          error: hubError.message,
+        });
+      }
+
+      // Fallback: manually assemble hubs if /hubs failed or returned empty
+      if (hubs.length === 0) {
+        try {
+          const onDeck = await plexService.getOnDeck(token, count);
+          if (onDeck.length > 0) {
+            hubs.push({
+              title: 'Continue Watching',
+              hubIdentifier: 'home.continue',
+              type: 'mixed',
+              items: onDeck,
+              more: false,
+            });
+          }
+        } catch (onDeckError: any) {
+          logger.warn('Failed to get on deck for fallback hubs', { error: onDeckError.message });
+        }
+
+        try {
+          const libraries = await plexService.getLibraries(token);
+          // Fetch all libraries in PARALLEL instead of sequentially
+          const libraryResults = await Promise.allSettled(
+            libraries.map(async (library) => {
+              const { items } = await plexService.getLibraryContent(library.key, token, {
+                offset: 0,
+                limit: count,
+                sort: 'addedAt',
+                order: 'desc',
+              });
+              return { library, items };
+            })
+          );
+
+          for (const result of libraryResults) {
+            if (result.status === 'fulfilled' && result.value.items.length > 0) {
+              const { library, items } = result.value;
+              hubs.push({
+                title: `Recently Added in ${library.title}`,
+                hubIdentifier: `hub.${library.type}.recentlyadded.${library.key}`,
+                type: library.type,
+                items,
+                more: true,
+              });
+            }
+          }
+        } catch (libsError: any) {
+          logger.warn('Failed to get libraries for fallback hubs', { error: libsError.message });
+        }
+      }
+
+      // Cap the number of hubs to avoid massive responses
+      const cappedHubs = hubs.slice(0, MAX_HUBS);
+
+      const responseData = { hubs: cappedHubs };
+      setCachedHubs(token, responseData);
+
+      return res.json(responseData);
+    } catch (error) {
+      logger.error('Failed to get hubs', { error });
+      return res.status(500).json({ error: 'Failed to get hubs' });
     }
   });
 
@@ -484,7 +649,7 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       // Set headers for download
       const filename = selectedPart.file.split('/').pop() || 'download';
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Disposition', buildContentDisposition(filename));
       res.setHeader('Content-Type', String(response.headers['content-type'] || 'application/octet-stream'));
       if (fileSize) {
         res.setHeader('Content-Length', fileSize.toString());
@@ -501,6 +666,98 @@ export const createMediaRouter = (db: DatabaseService) => {
       }
       return;
     }
+  });
+
+  // Get available resolution options for a media item
+  // Returns only resolutions that are <= the source resolution
+  router.get('/:ratingKey/resolutions', authMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const { ratingKey } = req.params;
+      const { token, serverUrl, error } = getUserCredentials(req);
+
+      if (error) {
+        return res.status(403).json({ error });
+      }
+
+      if (!token || !serverUrl) {
+        return res.status(500).json({ error: 'Plex server not configured' });
+      }
+
+      plexService.setServerConnection(serverUrl, token);
+      const metadata = await plexService.getMediaMetadata(ratingKey, token);
+
+      // Get source resolution from the media
+      const sourceMedia = metadata.Media?.[0];
+      if (!sourceMedia) {
+        return res.status(404).json({ error: 'No media found for this item' });
+      }
+
+      const sourceHeight = sourceMedia.height || 0;
+      const sourceWidth = sourceMedia.width || 0;
+
+      // Get available resolution presets based on source resolution
+      const availableResolutions = getAvailableResolutions(sourceHeight);
+      const sourceBitrate = sourceMedia.bitrate || 0; // kbps from Plex
+
+      // Add "Original" option at the top
+      const resolutions = [
+        {
+          id: 'original',
+          label: `Original (${sourceMedia.videoResolution || `${sourceWidth}x${sourceHeight}`})`,
+          height: sourceHeight,
+          width: sourceWidth,
+          isOriginal: true,
+          bitrate: sourceMedia.bitrate,
+          codec: sourceMedia.videoCodec,
+          container: sourceMedia.container,
+          fileSize: sourceMedia.Part?.[0]?.size,
+        },
+        ...availableResolutions.map(r => {
+          // Cap the target bitrate to the source bitrate so we never upscale quality
+          // (e.g., a 1080p source at 1 Mbps shouldn't be transcoded to 720p at 4 Mbps)
+          const cappedBitrate = sourceBitrate > 0
+            ? Math.min(r.maxVideoBitrate, sourceBitrate)
+            : r.maxVideoBitrate;
+          return {
+            ...r,
+            maxVideoBitrate: cappedBitrate,
+            isOriginal: false,
+            // Estimate file size based on video + audio bitrate and duration
+            // Audio is typically ~128-192kbps for AAC, using 160kbps as estimate
+            estimatedSize: sourceMedia.duration
+              ? Math.round(((cappedBitrate + 160) * 1000 * (sourceMedia.duration / 1000)) / 8)
+              : undefined,
+          };
+        }),
+      ];
+
+      return res.json({
+        resolutions,
+        source: {
+          height: sourceHeight,
+          width: sourceWidth,
+          resolution: sourceMedia.videoResolution,
+          bitrate: sourceMedia.bitrate,
+          codec: sourceMedia.videoCodec,
+          container: sourceMedia.container,
+        }
+      });
+    } catch (error) {
+      logger.error('Failed to get resolution options', { error });
+      return res.status(500).json({ error: 'Failed to get resolution options' });
+    }
+  });
+
+  // Get transcode progress
+  router.get('/transcode-progress/:cacheKey', authMiddleware, async (req: AuthRequest, res) => {
+    const { cacheKey } = req.params;
+    const progress = transcodeManager.getProgress(cacheKey);
+
+    if (!progress) {
+      return res.status(404).json({ error: 'Transcode job not found' });
+    }
+
+    return res.json(progress);
   });
 
   // Get season download size info
@@ -823,11 +1080,7 @@ export const createMediaRouter = (db: DatabaseService) => {
 
   // Get thumbnail/poster proxy
   // Support both Authorization header and scoped HttpOnly cookie for image requests
-  router.get('/thumb/:ratingKey', (req, res, next) => {
-    const cookie = req.headers.cookie?.match(/(?:^|;\s*)lda_image=([a-f0-9]{64})(?:;|$)/);
-    if (!req.headers.authorization && cookie) req.headers.authorization = 'Bearer ' + cookie[1];
-    return authMiddleware(req, res, next);
-  }, async (req: AuthRequest, res) => {
+  router.get('/thumb/:ratingKey', authMiddleware, async (req: AuthRequest, res) => {
     try {
       const { path } = req.query;
       if (typeof path !== 'string' || !/^\/library\/metadata\/\d+\/(thumb|art|banner)(\/\d+)?$/.test(path)) {
@@ -858,6 +1111,8 @@ export const createMediaRouter = (db: DatabaseService) => {
       if (response.headers['content-length']) {
         res.setHeader('Content-Length', String(response.headers['content-length']));
       }
+      // Cache thumbnails aggressively — posters rarely change
+      res.setHeader('Cache-Control', 'private, no-store');
 
       response.data.pipe(res);
       return;

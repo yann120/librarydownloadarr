@@ -4,8 +4,10 @@ import {
   AuthResponse,
   Library,
   MediaItem,
+  Hub,
   PlexPin,
   Settings,
+  WorkerInfo,
 } from '../types';
 
 class ApiClient {
@@ -45,6 +47,11 @@ class ApiClient {
   async checkSetupRequired(): Promise<boolean> {
     const response = await this.client.get<{ setupRequired: boolean }>('/auth/setup/required');
     return response.data.setupRequired;
+  }
+
+  async checkAdminLoginEnabled(): Promise<boolean> {
+    const response = await this.client.get<{ enabled: boolean }>('/auth/admin-login-enabled');
+    return response.data.enabled;
   }
 
   async setup(data: {
@@ -93,14 +100,40 @@ class ApiClient {
     return response.data.libraries;
   }
 
-  async getLibraryContent(libraryKey: string, viewType?: string): Promise<MediaItem[]> {
-    const response = await this.client.get<{ content: MediaItem[] }>(
+  async getLibraryContent(
+    libraryKey: string,
+    options?: {
+      viewType?: string;
+      offset?: number;
+      limit?: number;
+      sort?: string;
+      order?: 'asc' | 'desc';
+    }
+  ): Promise<{
+    content: MediaItem[];
+    totalSize: number;
+    offset: number;
+    limit: number;
+    hasMore: boolean;
+  }> {
+    const params: Record<string, string | number> = {};
+    if (options?.viewType) params.viewType = options.viewType;
+    if (options?.offset !== undefined) params.offset = options.offset;
+    if (options?.limit !== undefined) params.limit = options.limit;
+    if (options?.sort) params.sort = options.sort;
+    if (options?.order) params.order = options.order;
+
+    const response = await this.client.get<{
+      content: MediaItem[];
+      totalSize: number;
+      offset: number;
+      limit: number;
+      hasMore: boolean;
+    }>(
       `/libraries/${libraryKey}/content`,
-      {
-        params: viewType ? { viewType } : undefined,
-      }
+      { params }
     );
-    return response.data.content;
+    return response.data;
   }
 
   // Media endpoints
@@ -109,6 +142,13 @@ class ApiClient {
       params: { limit },
     });
     return response.data.media;
+  }
+
+  async getHubs(count: number = 12): Promise<Hub[]> {
+    const response = await this.client.get<{ hubs: Hub[] }>('/media/hubs', {
+      params: { count },
+    });
+    return response.data.hubs;
   }
 
   async searchMedia(query: string): Promise<MediaItem[]> {
@@ -159,6 +199,45 @@ class ApiClient {
 
   getDownloadUrl(ratingKey: string, partKey: string): string {
     return `/api/media/${ratingKey}/download?partKey=${encodeURIComponent(partKey)}`;
+  }
+
+  // Get available resolution options for a media item
+  async getResolutionOptions(ratingKey: string): Promise<{
+    resolutions: Array<{
+      id: string;
+      label: string;
+      height: number;
+      width: number;
+      isOriginal: boolean;
+      bitrate?: number;
+      codec?: string;
+      container?: string;
+      fileSize?: number;
+      maxVideoBitrate?: number;
+      estimatedSize?: number;
+    }>;
+    source: {
+      height: number;
+      width: number;
+      resolution: string;
+      bitrate: number;
+      codec: string;
+      container: string;
+    };
+  }> {
+    const response = await this.client.get(`/media/${ratingKey}/resolutions`);
+    return response.data;
+  }
+
+  // Get download URL for transcoded resolution
+  getTranscodeDownloadUrl(ratingKey: string, resolutionId: string): string {
+    return `/api/media/${ratingKey}/download/transcode?resolution=${encodeURIComponent(resolutionId)}`;
+  }
+
+  // Get transcode progress
+  async getTranscodeProgress(cacheKey: string): Promise<{ progress: number; status: string }> {
+    const response = await this.client.get(`/media/transcode-progress/${encodeURIComponent(cacheKey)}`);
+    return response.data;
   }
 
   async getSeasonSize(seasonRatingKey: string): Promise<{ totalSize: number; fileCount: number; totalSizeGB: string }> {
@@ -216,6 +295,135 @@ class ApiClient {
     const response = await this.client.get('/logs', { params });
     return response.data;
   }
+
+  // Transcode queue endpoints
+  async getTranscodeJobs(): Promise<TranscodeJob[]> {
+    const response = await this.client.get<{ jobs: TranscodeJob[] }>('/transcodes');
+    return response.data.jobs;
+  }
+
+  async getAvailableTranscodes(): Promise<TranscodeJob[]> {
+    const response = await this.client.get<{ jobs: TranscodeJob[] }>('/transcodes/available');
+    return response.data.jobs;
+  }
+
+  async getAllTranscodes(): Promise<TranscodeJob[]> {
+    const response = await this.client.get<{ jobs: TranscodeJob[] }>('/transcodes/all');
+    return response.data.jobs;
+  }
+
+  async getTranscodeCounts(): Promise<{ pending: number; transcoding: number; completed: number; error: number }> {
+    const response = await this.client.get('/transcodes/counts');
+    return response.data;
+  }
+
+  async getTranscodeJob(jobId: string): Promise<TranscodeJob> {
+    const response = await this.client.get<{ job: TranscodeJob }>(`/transcodes/${jobId}`);
+    return response.data.job;
+  }
+
+  async getTranscodesForMedia(ratingKey: string): Promise<TranscodeJob[]> {
+    const response = await this.client.get<{ jobs: TranscodeJob[] }>(`/transcodes/media/${ratingKey}`);
+    return response.data.jobs;
+  }
+
+  async queueTranscode(ratingKey: string, resolutionId: string): Promise<TranscodeJob> {
+    const response = await this.client.post<{ job: TranscodeJob }>('/transcodes', {
+      ratingKey,
+      resolutionId,
+    });
+    return response.data.job;
+  }
+
+  async queueBatchTranscode(ratingKeys: string[], resolutionId: string): Promise<{
+    results: Array<{ ratingKey: string; success: boolean; jobId?: string; error?: string }>;
+    successCount: number;
+    totalCount: number;
+  }> {
+    const response = await this.client.post('/transcodes/batch', { ratingKeys, resolutionId });
+    return response.data;
+  }
+
+  async cancelTranscode(jobId: string): Promise<void> {
+    await this.client.delete(`/transcodes/${jobId}`);
+  }
+
+  async moveTranscode(jobId: string, direction: 'up' | 'down'): Promise<void> {
+    await this.client.patch(`/transcodes/${jobId}/move`, { direction });
+  }
+
+  getTranscodeJobDownloadUrl(jobId: string): string {
+    return `/api/transcodes/${jobId}/download`;
+  }
+
+  // User management endpoints (admin only)
+  async getUsers(): Promise<UserInfo[]> {
+    const response = await this.client.get<{ users: UserInfo[] }>('/users');
+    return response.data.users;
+  }
+
+  async updateUserAdmin(userId: string, isAdmin: boolean): Promise<void> {
+    await this.client.patch(`/users/${userId}/admin`, { isAdmin });
+  }
+
+  async deleteUser(userId: string): Promise<void> {
+    await this.client.delete(`/users/${userId}`);
+  }
+
+  // Worker management endpoints (admin only)
+  async getWorkers(): Promise<{ workers: WorkerInfo[]; hasWorkerKey: boolean }> {
+    const response = await this.client.get<{ workers: WorkerInfo[]; hasWorkerKey: boolean }>('/settings/workers');
+    return response.data;
+  }
+
+  async deleteWorker(workerId: string): Promise<void> {
+    await this.client.delete(`/settings/workers/${workerId}`);
+  }
+
+  async generateWorkerKey(): Promise<string> {
+    const response = await this.client.post<{ key: string }>('/settings/workers/generate-key');
+    return response.data.key;
+  }
+}
+
+// User info type for user management
+export interface UserInfo {
+  id: string;
+  username: string;
+  email: string;
+  isAdmin: boolean;
+  type: 'admin' | 'plex';
+  createdAt: number;
+  lastLogin?: number;
+}
+
+// Transcode job type for frontend
+export interface TranscodeJob {
+  id: string;
+  userId: string;
+  ratingKey: string;
+  resolutionId: string;
+  resolutionLabel?: string;
+  resolutionHeight?: number;
+  maxBitrate?: number;
+  mediaTitle: string;
+  mediaType?: string;
+  filename: string;
+  status: 'pending' | 'transcoding' | 'completed' | 'error' | 'cancelled';
+  progress: number;
+  outputPath?: string;
+  fileSize?: number;
+  error?: string;
+  createdAt: number;
+  startedAt?: number;
+  completedAt?: number;
+  expiresAt?: number;
+  workerId?: string;
+  workerName?: string;
+  username?: string;
+  parentIndex?: number;
+  index?: number;
+  parentTitle?: string;
 }
 
 export const api = new ApiClient();

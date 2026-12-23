@@ -1,756 +1,166 @@
-# CLAUDE.md - Developer Reference for AI Agents
+# CLAUDE.md
 
-This document provides a comprehensive overview of the LibraryDownloadarr codebase to help Claude agents (or any AI assistant) get up to speed quickly and work effectively on this project.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Table of Contents
-1. [Project Overview](#project-overview)
-2. [Architecture & Tech Stack](#architecture--tech-stack)
-3. [Key Directories & Files](#key-directories--files)
-4. [Development Workflow](#development-workflow)
-5. [Common Tasks](#common-tasks)
-6. [Important Patterns & Conventions](#important-patterns--conventions)
-7. [Mobile & PWA Considerations](#mobile--pwa-considerations)
-8. [Testing & Building](#testing--building)
-9. [Git Workflow](#git-workflow)
-10. [Known Issues & Gotchas](#known-issues--gotchas)
-11. [API Overview](#api-overview)
-12. [Authentication Flow](#authentication-flow)
+## Post-Change Checklist
 
----
+**After making code changes, ALWAYS:**
+1. Run `cd backend && npm test` and `cd frontend && npm test` to run all tests
+2. Run `cd frontend && npx tsc --noEmit` and `cd backend && npx tsc --noEmit` to catch type errors
+3. Commit changes to main
+4. Push to origin (`git push origin main`) — this triggers GitHub Actions (tests + Docker build)
+5. Run `./deploy.sh` in the background — it validates TypeScript, waits for the GH Actions build to finish, pulls the new image, and redeploys via Portainer API automatically
+6. For quick iteration without waiting for GitHub Actions: `./deploy.sh --local` (builds Docker image locally then redeploys)
 
-## Project Overview
+**IMPORTANT:** Always use `./deploy.sh` to deploy. Do NOT manually push and restart — the script handles the full pipeline (validate → push triggers GH build → wait → pull → Portainer stop/start → health check).
 
-**LibraryDownloadarr** is a modern web application that provides a user-friendly interface for downloading media from a Plex Media Server. It integrates with Plex's authentication system and respects user permissions.
+## Build & Development Commands
 
-### Key Features
-- **Plex OAuth Authentication**: Users sign in with their Plex accounts
-- **Library Browsing**: Display movies, TV shows, and music with posters and metadata
-- **One-Click Downloads**: Download original media files directly
-- **Permission Respect**: Honors Plex's user access controls
-- **Progressive Web App (PWA)**: Installable on mobile devices
-- **Responsive Design**: Works on desktop, mobile browser, and PWA
-- **Download Management**: Real-time download progress with queue management
-- **Admin Features**: Download history, logs, and settings
+```bash
+# Backend (runs on port 5069)
+cd backend && npm run dev        # Dev server with nodemon
+cd backend && npm run build      # Compile TypeScript to dist/
+cd backend && npm run lint       # ESLint
 
-### Project Goals
-- Provide a sleek, Overseerr-like interface for Plex downloads
-- Respect Plex server permissions and user access
-- Work seamlessly on mobile and desktop
-- Maintain security through proper authentication
+# Frontend (runs on port 3000, proxies API to localhost:5069)
+cd frontend && npm run dev       # Vite dev server
+cd frontend && npm run build     # tsc + vite build (to frontend/dist)
+cd frontend && npm run lint      # ESLint
 
----
+# Docker
+docker-compose up --build        # Build and run locally
+./deploy.sh                      # Full deploy: validate -> wait for GH Actions -> Portainer redeploy
+./deploy.sh --local              # Local build + Portainer redeploy (skip GitHub Actions)
+```
 
-## Architecture & Tech Stack
+## Testing
 
-### Backend
-- **Runtime**: Node.js with Express
-- **Language**: TypeScript
-- **Database**: SQLite (via better-sqlite3)
-- **Authentication**: Session-based with express-session
-- **Plex Integration**: Direct Plex API calls (no official SDK)
-- **Logging**: Winston for structured logging
-- **File Serving**: Direct file streaming from Plex server paths
+Tests use **Vitest**. Backend uses **Supertest** with in-memory SQLite databases; Plex-dependent endpoints use mocked `plexService`. Frontend uses **@testing-library/react** with jsdom.
 
-**Location**: `/backend`
+```bash
+# Run all tests
+cd backend && npm test           # Backend tests (vitest + supertest)
+cd frontend && npm test          # Frontend tests (vitest + testing-library)
 
-### Frontend
-- **Framework**: React 18 with TypeScript
-- **Build Tool**: Vite
-- **Styling**: Tailwind CSS with custom dark theme
-- **State Management**: Zustand for auth, React Context for downloads
-- **Routing**: React Router v6
-- **API Client**: Axios
-- **PWA**: Service Worker + Web App Manifest
+# Watch mode for development
+cd backend && npm run test:watch
+cd frontend && npm run test:watch
 
-**Location**: `/frontend`
+# Run a single test file (vitest accepts a filename filter)
+cd backend && npx vitest run __tests__/routes/media.test.ts
+cd backend && npx vitest run __tests__/routes/          # all route tests
+cd frontend && npx vitest run src/__tests__/stores/authStore.test.ts
+```
+
+**Backend vitest config note:** `root` is set to `./src`, so test paths are relative to `backend/src/`. Uses `pool: 'forks'` (required for native `better-sqlite3` module).
+
+### Test Infrastructure
+
+- **Test helpers** in `backend/src/__tests__/helpers/`:
+  - `app-factory.ts` — `createTestApp()` returns `{ app, db }` with fresh in-memory SQLite. Mirrors `index.ts` but skips helmet, CORS, rate-limiting, static files.
+  - `auth-helpers.ts` — `createAdminAndToken(db)` and `createPlexUserAndToken(db)` insert users + sessions, return `{ user, password, token }`. Uses bcrypt cost 4 for speed.
+  - `plex-fixtures.ts` — Mock data: `MOCK_LIBRARIES`, `MOCK_METADATA_MOVIE`, `MOCK_METADATA_EPISODE`, `MOCK_SEARCH_RESULTS`, etc.
+  - `setup.ts` — Auto-loaded; mocks winston logger globally, sets `NODE_ENV=test`.
+
+- **Typical test pattern:**
+  ```typescript
+  const { app, db } = createTestApp();
+  const { token } = await createAdminAndToken(db);
+  vi.mocked(plexService.getLibraries).mockResolvedValue(MOCK_LIBRARIES);
+  await request(app).get('/api/libraries').set('Authorization', `Bearer ${token}`).expect(200);
+  ```
+
+- **Frontend setup** (`frontend/src/__tests__/setup.ts`): Mocks localStorage, window.location, matchMedia. Uses jsdom environment.
+
+### Testing Requirements
+
+For **ANY** code change, write tests for new/modified functionality. Run tests before committing. All tests must pass before deployment — CI enforces this.
+
+## Architecture
+
+**Monorepo** with `/backend`, `/frontend`, and `/worker` directories. In production, the frontend is built to static files and served by the backend Express server.
+
+### Backend (Node.js + Express + TypeScript)
+- **Entry point**: `backend/src/index.ts` — Express app setup, middleware, route registration
+- **Database**: SQLite via better-sqlite3 in `backend/src/models/database.ts` (single file, handles all CRUD + schema migrations)
+- **Auth**: Token-based sessions in `backend/src/middleware/auth.ts` — supports Bearer header and `?token=` query param (for iframe downloads). Two auth paths: local admin (bcrypt) and Plex OAuth (PIN-based via plex.tv). Brute-force protection locks IPs after 5 failed attempts for 15 minutes.
+- **Plex integration**: `backend/src/services/plexService.ts` — all Plex API calls (singleton)
+- **Transcoding**: `backend/src/services/transcodeManager.ts` — ffmpeg queue, hardware encoder detection (VAAPI → QSV → software fallback), concurrent job limits, 7-day cache TTL, crash recovery, distributed worker support
+- **Routes**: `backend/src/routes/` — auth, media, libraries, transcodes, settings, logs, users, worker. Each exported as `createXRouter(db)` factory.
+- **Worker auth**: `backend/src/middleware/workerAuth.ts` — token-based auth for distributed workers
+
+### Frontend (React 18 + Vite + Tailwind)
+- **State**: Zustand for auth (`stores/authStore.ts`), React Context for downloads (`contexts/DownloadContext.tsx`)
+- **API client**: `frontend/src/services/api.ts` — Axios-based, auto-attaches auth token
+- **Routing**: React Router v6 in `App.tsx` with `ProtectedRoute` wrapper
+- **Pages**: Dashboard, LibraryView, MediaDetail, Transcodes, Settings, Users, Help
+
+### Worker (Distributed Transcoding)
+Standalone Node.js service in `/worker/` with its own `package.json`, `Dockerfile`, `tsconfig.json`. Offloads ffmpeg work from the main server via pull-based architecture:
+1. Starts, detects GPU (NVENC/VAAPI/software) via `gpu-detector.ts`
+2. Registers with backend via `POST /api/worker/register` using `WORKER_KEY`
+3. Polls `POST /api/worker/claim` every 5s for pending transcode jobs
+4. Downloads source from Plex, runs ffmpeg, uploads result to backend
+5. Sends heartbeats every 30s; handles SIGTERM gracefully
+
+Key env vars: `SERVER_URL`, `WORKER_KEY`, `WORKER_NAME`, `MAX_CONCURRENT` (default 1).
+
+### Download Flow
+- **Original quality**: Hidden iframe → `/api/media/:ratingKey/download?partKey=...&token=...` → browser download manager
+- **Transcoded**: POST to `/api/transcodes` → ffmpeg queue → download from `/api/transcodes/:jobId/download`
+- **Bulk (ZIP)**: Season/album downloads stream through archiver as ZIP
+
+### Transcode Pipeline
+Uses **software decode + hardware encode**: FFmpeg decodes on CPU, uploads frames to GPU for scaling and encoding. CPU usage is expected even with GPU encoding. Hardware encoder is auto-detected at first transcode and cached. Detection order: VAAPI → QSV → software. `/dev/dri/renderD128` must be passed through for GPU access.
+
+### Database Schema & Migrations
+Single `DatabaseService` class in `backend/src/models/database.ts`. Constructor calls `initializeTables()` with `CREATE TABLE IF NOT EXISTS` for all tables, then inline column migrations using `pragma_table_info`:
+```typescript
+const hasColumn = this.db.prepare(
+  `SELECT COUNT(*) as count FROM pragma_table_info('table_name') WHERE name='column_name'`
+).get() as { count: number };
+if (hasColumn.count === 0) {
+  this.db.exec('ALTER TABLE table_name ADD COLUMN column_name TYPE');
+}
+```
+Tables: `admin_users`, `plex_users`, `sessions`, `settings`, `download_logs`, `transcode_jobs`, `failed_login_attempts`, `audit_log`, `workers`. Journal mode is `DELETE` (not WAL) for Docker bind-mount compatibility.
 
 ### Deployment
-- **Containerization**: Docker with docker-compose
-- **Multi-stage Build**: Frontend built and served by backend
-- **Volumes**: SQLite database and logs persisted
-- **Network**: Backend serves both API and static frontend
+- **CI** (`.github/workflows/test.yml`): TypeScript checks + tests on every push/PR to main
+- **Docker Build** (`.github/workflows/docker-publish.yml`): Multi-arch image (amd64/arm64), depends on test job passing. Tags: `latest`, semver, branch-sha.
+- **Worker Docker** (`.github/workflows/docker-publish-worker.yml`): Separate pipeline for worker image
+- **Dockerfile**: Multi-stage (backend-builder → frontend-builder → production on node:20-alpine with ffmpeg + VAAPI drivers). Frontend built to `/app/public/`, served as static files.
+- Portainer manages the stack (ID 16, endpoint 2) on the local server
+- `deploy.sh` orchestrates: validate TypeScript → wait for GH build → pull image → Portainer stop/start → health check
+- Secrets in `.secrets` (gitignored): `PORTAINER_API_KEY`
 
----
+## Key Patterns
 
-## Key Directories & Files
+### Page layout pattern
+Every page uses: `useMobileMenu()` hook + `<Sidebar>` + `<Header>` + safe-area insets for PWA.
 
-### Backend Structure
-```
-backend/
-├── src/
-│   ├── index.ts                 # Entry point, Express setup
-│   ├── config/
-│   │   └── index.ts            # Configuration (ports, Plex metadata)
-│   ├── db/
-│   │   ├── index.ts            # SQLite database initialization
-│   │   └── schema.sql          # Database schema
-│   ├── middleware/
-│   │   ├── auth.ts             # Authentication middleware
-│   │   └── error.ts            # Error handling middleware
-│   ├── routes/
-│   │   ├── auth.ts             # Login, logout, Plex OAuth
-│   │   ├── media.ts            # Media browsing and downloads
-│   │   ├── libraries.ts        # Library listing
-│   │   ├── settings.ts         # Admin settings (Plex URL/token)
-│   │   ├── downloads.ts        # Download history
-│   │   └── logs.ts             # System logs
-│   ├── services/
-│   │   └── plexService.ts      # Plex API integration
-│   ├── utils/
-│   │   └── logger.ts           # Winston logger setup
-│   └── types/
-│       └── index.ts            # TypeScript types
-├── package.json
-└── tsconfig.json
-```
-
-### Frontend Structure
-```
-frontend/
-├── src/
-│   ├── main.tsx                # Entry point, React setup
-│   ├── App.tsx                 # Routes and protected route logic
-│   ├── components/
-│   │   ├── Header.tsx          # Top navigation with safe area insets
-│   │   ├── Sidebar.tsx         # Left nav with library list
-│   │   ├── DownloadManager.tsx # Floating download progress widget
-│   │   └── MediaCard.tsx       # Reusable media poster card
-│   ├── pages/
-│   │   ├── Setup.tsx           # First-time admin setup
-│   │   ├── Login.tsx           # Login with Plex OAuth
-│   │   ├── Dashboard.tsx       # Home page with libraries
-│   │   ├── LibraryView.tsx     # Grid view of media in library
-│   │   ├── MediaDetail.tsx     # Detail page with download button
-│   │   ├── SearchResults.tsx   # Search results page
-│   │   ├── Settings.tsx        # Admin settings page
-│   │   ├── DownloadHistory.tsx # Admin download history
-│   │   └── Logs.tsx            # Admin logs page
-│   ├── stores/
-│   │   └── authStore.ts        # Zustand store for auth state
-│   ├── contexts/
-│   │   └── DownloadContext.tsx # React Context for download queue
-│   ├── services/
-│   │   └── api.ts              # Axios API client
-│   ├── hooks/
-│   │   └── useMobileMenu.ts    # Custom hook for mobile menu state
-│   ├── styles/
-│   │   └── index.css           # Tailwind + custom styles
-│   └── types/
-│       └── index.ts            # TypeScript types
-├── public/
-│   ├── manifest.json           # PWA manifest
-│   ├── service-worker.js       # Service worker for PWA
-│   ├── icon.svg                # App icon (SVG)
-│   ├── icon-*.png              # App icons (PNG)
-│   └── favicon.ico             # Favicon
-├── index.html                  # HTML entry point
-├── package.json
-├── tailwind.config.js          # Tailwind configuration
-├── vite.config.ts              # Vite configuration
-└── tsconfig.json
-```
-
-### Configuration Files
-```
-/
-├── docker-compose.yml          # Docker Compose configuration
-├── Dockerfile                  # Multi-stage Docker build
-├── README.md                   # User-facing documentation
-├── CLAUDE.md                   # This file
-└── .gitignore
-```
-
----
-
-## Development Workflow
-
-### Local Development Setup
-
-1. **Install Dependencies**
-   ```bash
-   # Backend
-   cd backend
-   npm install
-
-   # Frontend
-   cd ../frontend
-   npm install
-   ```
-
-2. **Start Development Servers**
-   ```bash
-   # Backend (runs on port 3001)
-   cd backend
-   npm run dev
-
-   # Frontend (runs on port 5173)
-   cd frontend
-   npm run dev
-   ```
-
-3. **Build for Production**
-   ```bash
-   # Frontend build (output to frontend/dist)
-   cd frontend
-   npm run build
-
-   # Backend build (output to backend/dist)
-   cd backend
-   npm run build
-   ```
-
-4. **Docker Build**
-   ```bash
-   # Build and run with Docker Compose
-   docker-compose up --build
-   ```
-
-### Important: Always Test Builds
-Before committing frontend changes, **always run `npm run build`** to catch TypeScript errors:
-```bash
-cd /home/user/LibraryDownloadarr/frontend
-npm run build
-```
-
----
-
-## Common Tasks
-
-### Adding a New API Endpoint
-
-1. **Create route in backend**
-   ```typescript
-   // backend/src/routes/myRoute.ts
-   import { Router } from 'express';
-   import { requireAuth } from '../middleware/auth';
-
-   const router = Router();
-
-   router.get('/my-endpoint', requireAuth, async (req, res) => {
-     try {
-       // Your logic here
-       res.json({ success: true });
-     } catch (error) {
-       res.status(500).json({ error: 'Error message' });
-     }
-   });
-
-   export default router;
-   ```
-
-2. **Register in backend/src/index.ts**
-   ```typescript
-   import myRoute from './routes/myRoute';
-   app.use('/api/my-route', myRoute);
-   ```
-
-3. **Add API call in frontend**
-   ```typescript
-   // frontend/src/services/api.ts
-   export const api = {
-     // ... existing methods
-     myEndpoint: () => axios.get('/api/my-route/my-endpoint'),
-   };
-   ```
-
-### Adding a New Page
-
-1. **Create page component**
-   ```typescript
-   // frontend/src/pages/MyPage.tsx
-   import React from 'react';
-   import { Header } from '../components/Header';
-   import { Sidebar } from '../components/Sidebar';
-   import { useMobileMenu } from '../hooks/useMobileMenu';
-
-   export const MyPage: React.FC = () => {
-     const { isMobileMenuOpen, toggleMobileMenu, closeMobileMenu } = useMobileMenu();
-
-     return (
-       <div className="flex h-screen overflow-hidden bg-dark">
-         <Sidebar isOpen={isMobileMenuOpen} onClose={closeMobileMenu} />
-         <div className="flex flex-col flex-1 overflow-hidden">
-           <Header onMenuClick={toggleMobileMenu} />
-           <main className="flex-1 p-4 md:p-8 overflow-y-auto">
-             <h2 className="text-2xl md:text-3xl font-bold mb-4 md:mb-6">My Page</h2>
-             {/* Your content here */}
-           </main>
-         </div>
-       </div>
-     );
-   };
-   ```
-
-2. **Add route in App.tsx**
-   ```typescript
-   <Route
-     path="/my-page"
-     element={
-       <ProtectedRoute>
-         <MyPage />
-       </ProtectedRoute>
-     }
-   />
-   ```
-
-### Adding Database Columns
-
-1. **Modify schema**
-   ```sql
-   -- backend/src/db/schema.sql
-   ALTER TABLE users ADD COLUMN new_field TEXT;
-   ```
-
-2. **Update database initialization**
-   ```typescript
-   // backend/src/db/index.ts
-   // Add migration logic if needed
-   ```
-
-3. **Update TypeScript types**
-   ```typescript
-   // backend/src/types/index.ts
-   export interface User {
-     // ... existing fields
-     newField?: string;
-   }
-   ```
-
-### Styling with Tailwind
-
-**Responsive Design Pattern:**
-```tsx
-<div className="text-sm md:text-base p-4 md:p-8 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3">
-  {/* Mobile-first approach with md: breakpoint at 768px */}
-</div>
-```
-
-**Custom Colors (see tailwind.config.js):**
-- `bg-dark` - Main background (#0a0a0f)
-- `bg-dark-100` - Cards/panels (#0f0f23)
-- `bg-dark-200` - Hover states (#1a1a2e)
-- `bg-dark-50` - Borders (#2d2d2d)
-- `text-primary-500` - Primary orange (#e87c03)
-- `text-secondary-500` - Secondary purple (#b794f4)
-
----
-
-## Important Patterns & Conventions
-
-### Authentication Pattern
+### Non-ASCII filename handling
+HTTP headers can't contain non-ASCII chars. Always use RFC 5987 encoding for Content-Disposition:
 ```typescript
-// All protected routes use requireAuth middleware
-router.get('/protected', requireAuth, async (req, res) => {
-  const userId = req.session.userId;  // Available after requireAuth
-  const user = req.user;              // User object attached to request
-});
-```
-
-### Error Handling Pattern
-```typescript
-// Backend
-try {
-  const data = await someAsyncOperation();
-  res.json(data);
-} catch (error) {
-  logger.error('Operation failed', { error, userId: req.session.userId });
-  res.status(500).json({ error: 'User-friendly error message' });
-}
-
-// Frontend
-try {
-  await api.someOperation();
-  // Success handling
-} catch (err: any) {
-  setError(err.response?.data?.error || 'Fallback error message');
-}
-```
-
-### Download Flow Pattern
-1. User clicks download button
-2. Frontend calls `/api/media/:ratingKey/download`
-3. Backend creates download record in database
-4. Backend streams file with proper headers
-5. Download progress tracked via DownloadContext
-6. DownloadManager widget shows progress
-7. Download history recorded for admin
-
-### Responsive Component Pattern
-Every page with Header/Sidebar should:
-1. Import `useMobileMenu` hook
-2. Pass `isOpen`, `onClose` to Sidebar
-3. Pass `onMenuClick` to Header
-4. Use responsive Tailwind classes (`md:`, `sm:`)
-5. Apply safe area insets if needed (PWA)
-
----
-
-## Mobile & PWA Considerations
-
-### Safe Area Insets (iPhone Notch Support)
-Always respect safe areas in PWA for devices with notches:
-
-```typescript
-// Header component
-style={{
-  paddingTop: 'calc(0.75rem + env(safe-area-inset-top))',
-}}
-
-// Sidebar component
-style={{
-  paddingTop: 'calc(1rem + env(safe-area-inset-top))',
-  paddingBottom: 'calc(1rem + env(safe-area-inset-bottom))',
-  paddingLeft: 'calc(1rem + env(safe-area-inset-left))',
-}}
+const asciiFallback = filename.replace(/[^\x20-\x7E]/g, '_');
+const utf8Encoded = encodeURIComponent(filename).replace(/'/g, '%27');
+res.setHeader('Content-Disposition', `attachment; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`);
 ```
 
 ### Mobile Plex OAuth
-**CRITICAL**: `window.open()` must be called **synchronously** in click handler on mobile browsers:
-
-```typescript
-// ❌ WRONG - Will be blocked on mobile
-const handleLogin = async () => {
-  const pin = await generatePin();  // Async operation
-  window.open(pin.url, '_blank');   // TOO LATE - popup blocked
-};
-
-// ✅ CORRECT - Open immediately
-const handleLogin = async () => {
-  const authWindow = window.open('about:blank', '_blank');  // Open immediately
-  const pin = await generatePin();
-  if (authWindow) {
-    authWindow.location.href = pin.url;  // Navigate blank window
-  }
-};
-```
-
-### PWA Theme Colors
-- `theme-color` meta tag: `#0f0f23` (dark background, not orange)
-- Manifest `background_color`: `#0f0f23`
-- Manifest `theme_color`: `#0f0f23`
-- This prevents orange overflow areas on mobile
-
-### Mobile Menu Pattern
-```typescript
-const { isMobileMenuOpen, toggleMobileMenu, closeMobileMenu } = useMobileMenu();
-// Hook handles:
-// - Mobile menu state
-// - Auto-close on window resize (desktop)
-// - Backdrop click handling
-```
-
----
-
-## Testing & Building
-
-### Frontend Build & Type Check
-```bash
-cd frontend
-npm run build  # Runs `tsc && vite build`
-```
-**Always run this before committing!** Catches TypeScript errors.
-
-### Backend Build
-```bash
-cd backend
-npm run build  # Compiles TypeScript to dist/
-```
-
-### Manual Testing Checklist
-- [ ] Desktop browser (Chrome/Firefox)
-- [ ] Mobile browser (Safari iOS, Chrome Android)
-- [ ] PWA installed (iOS and/or Android)
-- [ ] Plex OAuth flow works
-- [ ] Downloads complete successfully
-- [ ] Admin features accessible (if admin user)
-- [ ] Mobile menu opens/closes properly
-- [ ] Safe areas respected (iPhone notch)
-
----
-
-## Git Workflow
-
-### Branch Naming
-- Feature branches: `claude/feature-name-{sessionId}`
-- Always use the session ID suffix provided in context
-
-### Commit Messages
-Use descriptive commit messages with this format:
-```
-Short summary (50 chars or less)
-
-Detailed explanation:
-- What problem this solves
-- What changed
-- Why this approach was taken
-
-Files modified:
-- file/path/one.ts - Description
-- file/path/two.tsx - Description
-```
-
-### Pushing Changes
-```bash
-git add -A
-git commit -m "Your commit message"
-git push -u origin <branch-name>
-```
-
-**Important**: If push fails with "fetch first" error:
-```bash
-git pull --rebase origin <branch-name>
-git push -u origin <branch-name>
-```
-
----
-
-## Known Issues & Gotchas
-
-### 1. Mobile Popup Blocking
-**Issue**: Mobile browsers block `window.open()` if not called directly in user gesture.
-
-**Solution**: Open blank window immediately (synchronously), then navigate it after async operations.
-
-### 2. Plex API Rate Limiting
-**Issue**: Plex API has rate limits; excessive requests can cause temporary blocks.
-
-**Solution**: Cache library and media data when possible. Don't poll too frequently.
-
-### 3. File Path Permissions
-**Issue**: Backend needs read access to Plex media files for downloads.
-
-**Solution**: Ensure Docker volume mounts match Plex library paths, or run backend with appropriate permissions.
-
-### 4. Session Persistence
-**Issue**: Sessions stored in memory by default; lost on server restart.
-
-**Solution**: Users must re-login after server restart. Future: consider session store (Redis, database).
-
-### 5. Plex Server Name Detection
-**Issue**: Plex `/identity` endpoint doesn't return `friendlyName`.
-
-**Solution**: Query both `/identity` (for machineIdentifier) and `/` (for friendlyName).
-
-### 6. CORS in Development
-**Issue**: Frontend (port 5173) calling backend (port 3001) triggers CORS.
-
-**Solution**: Backend has CORS middleware configured for development. In production, frontend is served by backend (no CORS issue).
-
-### 7. PWA Service Worker Caching
-**Issue**: Service worker caches can cause stale content.
-
-**Solution**: Service worker uses network-first strategy. Clear browser cache if seeing stale content.
-
-### 8. TypeScript Strict Null Checks
-**Issue**: Plex API responses can have nullable fields.
-
-**Solution**: Always check for null/undefined before using optional fields:
-```typescript
-const title = media.title || 'Unknown Title';
-const year = media.year ? `(${media.year})` : '';
-```
-
----
-
-## API Overview
-
-### Authentication Endpoints
-
-**POST /api/auth/login**
-- Body: `{ username, password }`
-- Returns: `{ user, token }`
-- Local admin login
-
-**POST /api/auth/plex/pin**
-- Generates Plex OAuth PIN
-- Returns: `{ id, code, url }`
-
-**POST /api/auth/plex/callback**
-- Body: `{ pinId }`
-- Exchanges PIN for Plex user token
-- Returns: `{ user, token }`
-
-**POST /api/auth/logout**
-- Destroys session
-- Returns: `{ success }`
-
-### Media Endpoints
-
-**GET /api/libraries**
-- Requires auth
-- Returns: Array of Library objects
-
-**GET /api/media/library/:libraryKey**
-- Requires auth
-- Returns: Array of Media objects in library
-
-**GET /api/media/:ratingKey**
-- Requires auth
-- Returns: Detailed Media object
-
-**GET /api/media/:ratingKey/download**
-- Requires auth
-- Streams media file with Content-Disposition header
-- Records download in history
-
-**GET /api/media/search?q={query}**
-- Requires auth
-- Returns: Array of Media objects matching query
-
-### Admin Endpoints
-
-**GET /api/settings**
-- Requires admin
-- Returns: Settings object (Plex URL, token status, machine ID, server name)
-
-**PUT /api/settings**
-- Requires admin
-- Body: `{ plexUrl, plexToken }`
-- Auto-fetches machine ID and server name
-- Returns: Updated settings
-
-**GET /api/downloads/history**
-- Requires admin
-- Returns: Array of DownloadRecord objects
-
-**GET /api/logs**
-- Requires admin
-- Query params: `level`, `startDate`, `endDate`
-- Returns: Array of log entries
-
-### Setup Endpoint
-
-**GET /api/setup/required**
-- Public endpoint
-- Returns: `boolean` (true if setup needed)
-
-**POST /api/setup/initialize**
-- Public endpoint (only works if setup required)
-- Body: `{ username, password }`
-- Creates first admin user
-- Returns: `{ user, token }`
-
----
-
-## Authentication Flow
-
-### Local Admin Login
-1. User enters username/password
-2. Frontend calls POST `/api/auth/login`
-3. Backend verifies credentials against database
-4. Session created, user object returned
-5. Frontend stores auth state in Zustand
-
-### Plex OAuth Login
-1. User clicks "Sign in with Plex"
-2. Frontend calls POST `/api/auth/plex/pin` to generate PIN
-3. Blank window opens immediately (sync)
-4. After PIN received, navigate window to Plex auth URL
-5. Frontend polls POST `/api/auth/plex/callback` every 2 seconds
-6. Backend exchanges PIN for Plex auth token
-7. Backend validates user has access to configured Plex server
-8. Backend creates/updates user in database
-9. Session created, user object returned
-10. Frontend stores auth state in Zustand
-11. Polling stops, user redirected to home
-
-### Session Management
-- Sessions stored in `req.session` via express-session
-- Session cookie: `librarydownloadarr-session`
-- `requireAuth` middleware checks `req.session.userId`
-- Logout destroys session
-
----
-
-## Database Schema Overview
-
-### users Table
-```sql
-CREATE TABLE users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT UNIQUE NOT NULL,
-  password_hash TEXT,           -- Only for local admin
-  plex_user_id TEXT,            -- Plex user ID
-  plex_username TEXT,           -- Plex username
-  plex_email TEXT,              -- Plex email
-  is_admin BOOLEAN DEFAULT 0,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-)
-```
-
-### settings Table
-```sql
-CREATE TABLE settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-)
-```
-**Keys:**
-- `plex_url` - Plex server URL
-- `plex_token` - Plex auth token
-- `plex_machine_id` - Plex server machine identifier
-- `plex_server_name` - Friendly server name
-
-### download_history Table
-```sql
-CREATE TABLE download_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER NOT NULL,
-  media_title TEXT NOT NULL,
-  media_type TEXT NOT NULL,     -- 'movie', 'episode', 'track'
-  file_path TEXT NOT NULL,
-  file_size INTEGER,
-  download_date DATETIME DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (user_id) REFERENCES users(id)
-)
-```
-
----
-
-## Quick Reference: File Locations
-
-**Need to modify...**
-
-- **Plex API calls** → `backend/src/services/plexService.ts`
-- **Authentication logic** → `backend/src/routes/auth.ts`, `backend/src/middleware/auth.ts`
-- **Database queries** → `backend/src/db/index.ts`
-- **API endpoints** → `backend/src/routes/*`
-- **Frontend auth state** → `frontend/src/stores/authStore.ts`
-- **Download state** → `frontend/src/contexts/DownloadContext.tsx`
-- **API calls** → `frontend/src/services/api.ts`
-- **Styling** → `frontend/tailwind.config.js`, `frontend/src/styles/index.css`
-- **Mobile menu logic** → `frontend/src/hooks/useMobileMenu.ts`
-- **PWA configuration** → `frontend/public/manifest.json`, `frontend/public/service-worker.js`
-- **Docker setup** → `docker-compose.yml`, `Dockerfile`
-
----
-
-## Tips for AI Agents
-
-1. **Always read files before editing** - The Edit tool requires this
-2. **Run builds to catch errors** - `npm run build` before committing
-3. **Test mobile scenarios** - OAuth, safe areas, responsive design
-4. **Check TypeScript types** - Many Plex API fields are optional
-5. **Use parallel tool calls** - Read multiple files at once when possible
-6. **Maintain consistent patterns** - Follow existing code structure
-7. **Consider PWA implications** - Safe areas, popups, service workers
-8. **Log appropriately** - Use Winston logger, include context
-9. **Handle errors gracefully** - User-friendly messages, proper HTTP codes
-10. **Document significant changes** - Update this file if architecture changes
-
----
-
-## Getting Help
-
-- **User Documentation**: See `README.md`
-- **Plex API**: https://github.com/Arcanemagus/plex-api/wiki
-- **React Router v6**: https://reactrouter.com/
-- **Tailwind CSS**: https://tailwindcss.com/docs
-- **Zustand**: https://github.com/pmndrs/zustand
-- **PWA**: https://web.dev/progressive-web-apps/
-
----
-
-**Last Updated**: 2025-11-07 (Session: claude/add-download-progress-bar-011CUsC4Kdw1m1yxqpX5x1oG)
-
-**Maintenance Note**: When making significant architectural changes, please update this document to help future agents understand the codebase.
+`window.open()` must be called **synchronously** in the click handler (before any await). Open `about:blank` first, then navigate after async PIN generation.
+
+### Tailwind custom colors
+Defined in `frontend/tailwind.config.js`:
+- `bg-dark` (#0F0F0F), `bg-dark-100` (#252525), `bg-dark-200` (#1F1F1F)
+- `text-primary-500` (#6366f1 indigo), `text-secondary-500` (#a855f7 purple)
+
+## Known Gotchas
+
+- **No `backend/src/db/` directory** — the database is at `backend/src/models/database.ts`
+- **No `backend/src/middleware/error.ts`** — error handler is inline in `index.ts`
+- Sessions are in-memory SQLite (lost on restart) — users must re-login after deploy
+- Plex API fields are often nullable — always use optional chaining
+- The frontend dev server runs on port **3000** (configured in `vite.config.ts`), not 5173
+- The backend runs on port **5069**, not 3001
+- Audit logging is available via `db.logAuditEvent()` — use it for security-relevant actions

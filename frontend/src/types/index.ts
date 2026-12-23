@@ -37,6 +37,8 @@ export interface MediaItem {
   parentTitle?: string; // Season name for episodes, Album for tracks
   index?: number; // Episode number or Track number
   parentIndex?: number; // Season number
+  parentRatingKey?: string; // Parent ratingKey (show for season, season for episode)
+  grandparentRatingKey?: string; // Grandparent ratingKey (show for episode)
   Media?: MediaPart[];
 }
 
@@ -63,6 +65,14 @@ export interface Part {
   container: string;
 }
 
+export interface Hub {
+  title: string;
+  hubIdentifier: string;
+  type: string;
+  items: MediaItem[];
+  more: boolean;
+}
+
 export interface PlexPin {
   state: string;
   id: number;
@@ -70,9 +80,26 @@ export interface PlexPin {
   url: string;
 }
 
+export interface PathMapping {
+  plexPath: string;
+  localPath: string;
+}
+
 export interface Settings {
   plexUrl: string;
   hasPlexToken: boolean;
   plexMachineId?: string;
   plexServerName?: string;
+  pathMappings?: PathMapping[];
+  maxConcurrentTranscodes?: number;
+}
+
+export interface WorkerInfo {
+  id: string;
+  name: string;
+  capabilities?: string;
+  lastHeartbeat?: number;
+  status: 'online' | 'offline';
+  activeJobs: number;
+  createdAt: number;
 }

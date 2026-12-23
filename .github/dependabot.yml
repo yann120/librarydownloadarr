@@ -4,6 +4,7 @@ updates:
     directories:
       - /backend
       - /frontend
+      - /worker
     schedule:
       interval: weekly
       day: monday

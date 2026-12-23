@@ -1,21 +1,23 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, ReactNode } from 'react';
 import { api } from '../services/api';
 
 interface Download {
   id: string;
-  ratingKey: string;
-  partKey: string;
   filename: string;
   title: string;
-  progress: number;
-  status: 'downloading' | 'completed' | 'error';
+  status: 'started' | 'error';
   error?: string;
-  isBulkDownload?: boolean; // True for season/album zips (no progress tracking)
 }
 
 interface DownloadContextType {
   downloads: Download[];
-  startDownload: (ratingKey: string, partKey: string, filename: string, title: string) => Promise<void>;
+  startDownload: (
+    ratingKey: string,
+    partKey: string,
+    filename: string,
+    title: string,
+    options?: { resolutionId?: string; resolutionLabel?: string; isOriginal?: boolean }
+  ) => Promise<void>;
   removeDownload: (id: string) => void;
 }
 
@@ -36,130 +38,49 @@ interface DownloadProviderProps {
 export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) => {
   const [downloads, setDownloads] = useState<Download[]>([]);
 
-  // Warn user before closing/refreshing if downloads are in progress
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      const activeDownloads = downloads.filter(d => d.status === 'downloading');
-
-      if (activeDownloads.length > 0) {
-        // Standard way to show browser confirmation dialog
-        e.preventDefault();
-        e.returnValue = ''; // Chrome requires returnValue to be set
-      }
-    };
-
-    window.addEventListener('beforeunload', handleBeforeUnload);
-
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-    };
-  }, [downloads]);
-
   const startDownload = async (
     ratingKey: string,
     partKey: string,
     filename: string,
-    title: string
+    title: string,
+    options?: { resolutionId?: string; resolutionLabel?: string; isOriginal?: boolean }
   ): Promise<void> => {
-    const downloadId = `${ratingKey}-${partKey}-${Date.now()}`;
+    const downloadId = `${ratingKey}-${Date.now()}`;
 
-    // Check if this is a bulk download (season or album ZIP)
-    const isBulkDownload = partKey.includes('/season/') || partKey.includes('/album/');
+    // For transcoded (non-original) downloads, this shouldn't be called anymore
+    // since we queue them instead. But keep the check just in case.
+    if (options?.resolutionId && !options?.isOriginal) {
+      console.warn('Transcoded downloads should use the queue system');
+      return;
+    }
 
-    // Add download to state
+    // Add download notification
     const newDownload: Download = {
       id: downloadId,
-      ratingKey,
-      partKey,
       filename,
-      title,
-      progress: 0,
-      status: 'downloading',
-      isBulkDownload,
+      title: options?.resolutionLabel ? `${title} [${options.resolutionLabel}]` : title,
+      status: 'started',
     };
 
     setDownloads((prev) => [...prev, newDownload]);
 
     try {
-      // Check if partKey is already a full URL (for bulk downloads) or a path fragment
-      const downloadUrl = partKey.startsWith('/api/')
-        ? partKey // Already a full URL for bulk downloads
-        : api.getDownloadUrl(ratingKey, partKey); // Single file download
+      const downloadUrl = partKey.startsWith('/api/') ? partKey : api.getDownloadUrl(ratingKey, partKey);
 
-      // Fetch with progress tracking
-      const response = await fetch(downloadUrl, {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem('token')}`,
-        },
-      });
+      // Use an invisible iframe to trigger the download
+      // This lets the browser's download manager handle it properly
+      // without navigating away from the current page
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      iframe.src = downloadUrl;
+      document.body.appendChild(iframe);
 
-      if (!response.ok) {
-        // Try to extract error message from JSON response
-        let errorMessage = 'Download failed';
-        try {
-          const errorData = await response.json();
-          errorMessage = errorData.error || errorMessage;
-        } catch {
-          // If JSON parsing fails, use status text
-          errorMessage = response.statusText || errorMessage;
-        }
-        throw new Error(errorMessage);
-      }
+      // Clean up iframe after a delay (download should have started by then)
+      setTimeout(() => {
+        document.body.removeChild(iframe);
+      }, 5000);
 
-      const contentLength = response.headers.get('content-length');
-      const total = contentLength ? parseInt(contentLength, 10) : 0;
-
-      const reader = response.body?.getReader();
-      if (!reader) {
-        throw new Error('Stream not available');
-      }
-
-      const chunks: Uint8Array[] = [];
-      let receivedLength = 0;
-
-      while (true) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-
-        chunks.push(value);
-        receivedLength += value.length;
-
-        // Update progress - only for non-bulk downloads with known size
-        // Bulk downloads (zips) don't have Content-Length, so we can't track progress
-        if (!isBulkDownload && total > 0) {
-          const progress = Math.round((receivedLength / total) * 100);
-          setDownloads((prev) =>
-            prev.map((d) =>
-              d.id === downloadId
-                ? { ...d, progress }
-                : d
-            )
-          );
-        }
-      }
-
-      // Create blob and download
-      const blob = new Blob(chunks as BlobPart[]);
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-
-      // Mark as completed
-      setDownloads((prev) =>
-        prev.map((d) =>
-          d.id === downloadId
-            ? { ...d, status: 'completed', progress: 100 }
-            : d
-        )
-      );
-
-      // Remove after 3 seconds
+      // Remove the notification after 3 seconds
       setTimeout(() => {
         setDownloads((prev) => prev.filter((d) => d.id !== downloadId));
       }, 3000);

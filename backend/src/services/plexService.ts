@@ -1,3 +1,4 @@
+import { plexOrigin } from '../utils/plexOrigin';
 import axios from 'axios';
 import { parseString } from 'xml2js';
 import { logger } from '../utils/logger';
@@ -17,6 +18,32 @@ export interface PlexLibrary {
   key: string;
   title: string;
   type: string;
+}
+
+// Resolution presets for transcoding
+// Users can only select resolutions at or below their source resolution
+export interface ResolutionPreset {
+  id: string;
+  label: string;
+  height: number;          // Height in pixels (used for comparison)
+  width: number;           // Width in pixels
+  maxVideoBitrate: number; // Max video bitrate in kbps
+  videoCodec: string;      // Target video codec
+  audioCodec: string;      // Target audio codec
+  container: string;       // Output container format
+}
+
+export const RESOLUTION_PRESETS: ResolutionPreset[] = [
+  { id: '4k', label: '4K (2160p)', height: 2160, width: 3840, maxVideoBitrate: 20000, videoCodec: 'h264', audioCodec: 'aac', container: 'mp4' },
+  { id: '1080p', label: '1080p', height: 1080, width: 1920, maxVideoBitrate: 8000, videoCodec: 'h264', audioCodec: 'aac', container: 'mp4' },
+  { id: '720p', label: '720p', height: 720, width: 1280, maxVideoBitrate: 4000, videoCodec: 'h264', audioCodec: 'aac', container: 'mp4' },
+  { id: '480p', label: '480p', height: 480, width: 854, maxVideoBitrate: 2000, videoCodec: 'h264', audioCodec: 'aac', container: 'mp4' },
+  { id: '360p', label: '360p (SD)', height: 360, width: 640, maxVideoBitrate: 1000, videoCodec: 'h264', audioCodec: 'aac', container: 'mp4' },
+];
+
+// Get available resolution options based on source resolution (only show options <= source)
+export function getAvailableResolutions(sourceHeight: number): ResolutionPreset[] {
+  return RESOLUTION_PRESETS.filter(preset => preset.height <= sourceHeight);
 }
 
 export interface PlexMedia {
@@ -42,6 +69,7 @@ export interface PlexMedia {
   index?: number;
   parentIndex?: number;
   parentRatingKey?: string;
+  grandparentRatingKey?: string;
   allowSync?: boolean | number | string; // Download permission: false/0/'0' means download disabled
   Media?: Array<{
     id: number;
@@ -82,6 +110,15 @@ export interface PlexAuthResponse {
   };
 }
 
+export interface PlexHub {
+  title: string;
+  hubIdentifier: string;
+  type: string;
+  size: number;
+  more: boolean;
+  Metadata: PlexMedia[];
+}
+
 export class PlexService {
   private plexUrl: string | null = null;
   constructor() {
@@ -96,78 +133,13 @@ export class PlexService {
     };
   }
 
-  private parseConnectionDetails(urlOrHostname: string): { hostname: string; port: number; https: boolean } {
-    try {
-      if (urlOrHostname.startsWith('http://') || urlOrHostname.startsWith('https://')) {
-        const url = new URL(urlOrHostname);
-        const port = url.port ? parseInt(url.port) : (url.protocol === 'https:' ? 443 : 32400);
-        const https = url.protocol === 'https:';
-
-        logger.debug('Parsed connection details from URL', {
-          input: urlOrHostname,
-          hostname: url.hostname,
-          port: port,
-          https: https
-        });
-
-        return {
-          hostname: url.hostname,
-          port: port,
-          https: https
-        };
-      }
-
-      if (urlOrHostname.includes(':')) {
-        const [hostname, portStr] = urlOrHostname.split(':');
-        const port = parseInt(portStr) || 32400;
-        logger.debug('Parsed connection details from host:port', { hostname, port });
-        return { hostname, port, https: false };
-      }
-
-      logger.debug('Using hostname with default port', { hostname: urlOrHostname, port: 32400 });
-      return { hostname: urlOrHostname, port: 32400, https: false };
-    } catch (error) {
-      logger.warn('Failed to parse Plex URL, using defaults', { urlOrHostname, error });
-      return { hostname: urlOrHostname, port: 32400, https: false };
-    }
-  }
-
-  private initializeClient(urlOrHostname: string, _token: string): void {
-    const connectionDetails = this.parseConnectionDetails(urlOrHostname);
-    const protocol = connectionDetails.https ? 'https' : 'http';
-    this.plexUrl = `${protocol}://${connectionDetails.hostname}:${connectionDetails.port}`;
-
-    logger.debug('Plex connection initialized', {
-      hostname: connectionDetails.hostname,
-      port: connectionDetails.port,
-      https: connectionDetails.https
-    });
-  }
-
-  setServerConnection(urlOrHostname: string, token: string): void {
-    this.initializeClient(urlOrHostname, token);
-  }
-
-  async testConnection(): Promise<boolean> {
-    if (!this.plexUrl) {
-      return false;
-    }
-
-    try {
-      await axios.get(`${this.plexUrl}/`, this.getAxiosConfig());
-      return true;
-    } catch (error) {
-      logger.error('Failed to connect to Plex server', { error });
-      return false;
-    }
+  setServerConnection(urlOrHostname: string, _token: string): void {
+    this.plexUrl = plexOrigin(urlOrHostname);
   }
 
   async testConnectionWithCredentials(urlOrHostname: string, token: string): Promise<boolean> {
     try {
-      const connectionDetails = this.parseConnectionDetails(urlOrHostname);
-      const protocol = connectionDetails.https ? 'https' : 'http';
-      const url = `${protocol}://${connectionDetails.hostname}:${connectionDetails.port}`;
-
+      const url = plexOrigin(urlOrHostname);
       await axios.get(`${url}/`, this.getAxiosConfig({
         'X-Plex-Token': token,
       }));
@@ -487,23 +459,55 @@ export class PlexService {
     }
   }
 
-  async getLibraryContent(libraryKey: string, userToken?: string, viewType?: string): Promise<PlexMedia[]> {
+  async getLibraryContent(
+    libraryKey: string,
+    userToken?: string,
+    options?: {
+      viewType?: string;
+      offset?: number;
+      limit?: number;
+      sort?: string;
+      order?: 'asc' | 'desc';
+    }
+  ): Promise<{ items: PlexMedia[]; totalSize: number }> {
     if (!this.plexUrl) {
       throw new Error('Plex server not configured');
     }
 
     try {
+      const viewType = options?.viewType;
       let endpoint = `/library/sections/${libraryKey}/all`;
       if (viewType === 'albums') {
         endpoint = `/library/sections/${libraryKey}/albums`;
       }
 
-      const response = await axios.get(`${this.plexUrl}${endpoint}`, this.getAxiosConfig({
+      const config = this.getAxiosConfig({
         'X-Plex-Token': userToken || '',
         'Accept': 'application/json',
-      }));
+      });
 
-      return response.data?.MediaContainer?.Metadata || [];
+      // Add pagination params
+      config.params = {};
+      if (options?.offset !== undefined) {
+        config.params['X-Plex-Container-Start'] = options.offset;
+      }
+      if (options?.limit !== undefined) {
+        config.params['X-Plex-Container-Size'] = options.limit;
+      }
+
+      // Add sorting params - Plex uses format like "titleSort:asc" or "addedAt:desc"
+      if (options?.sort) {
+        const order = options.order || 'asc';
+        config.params['sort'] = `${options.sort}:${order}`;
+      }
+
+      const response = await axios.get(`${this.plexUrl}${endpoint}`, config);
+
+      const mediaContainer = response.data?.MediaContainer;
+      const items = mediaContainer?.Metadata || [];
+      const totalSize = mediaContainer?.totalSize || mediaContainer?.size || items.length;
+
+      return { items, totalSize };
     } catch (error) {
       logger.error('Failed to get library content', { error });
       throw new Error('Failed to get library content');
@@ -515,8 +519,9 @@ export class PlexService {
       throw new Error('Plex server not configured');
     }
 
+    if (typeof ratingKey !== 'string' || !/^\d+$/.test(ratingKey)) throw new Error('Invalid rating key');
     try {
-      const response = await axios.get(`${this.plexUrl}/library/metadata/${ratingKey}`, this.getAxiosConfig({
+      const response = await axios.get(`${this.plexUrl}/library/metadata/${encodeURIComponent(ratingKey)}`, this.getAxiosConfig({
         'X-Plex-Token': userToken || '',
         'Accept': 'application/json',
       }));
@@ -677,6 +682,58 @@ export class PlexService {
       logger.error('Failed to get recently added', {
         error: error.message,
         stack: error.stack
+      });
+      throw error;
+    }
+  }
+
+  async getHubs(userToken: string, count: number = 12): Promise<PlexHub[]> {
+    if (!this.plexUrl) {
+      throw new Error('Plex server not configured');
+    }
+
+    try {
+      const axiosConfig = this.getAxiosConfig({
+        'X-Plex-Token': userToken,
+        'Accept': 'application/json',
+      });
+      axiosConfig.params = { count };
+
+      const response = await axios.get(`${this.plexUrl}/hubs`, axiosConfig);
+
+      const hubs: PlexHub[] = response.data?.MediaContainer?.Hub || [];
+      return hubs.filter(hub => hub.Metadata && hub.Metadata.length > 0);
+    } catch (error: any) {
+      logger.error('Failed to get hubs', {
+        error: error.message,
+        stack: error.stack,
+      });
+      throw error;
+    }
+  }
+
+  async getOnDeck(userToken: string, limit: number = 12): Promise<PlexMedia[]> {
+    if (!this.plexUrl) {
+      throw new Error('Plex server not configured');
+    }
+
+    try {
+      const axiosConfig = this.getAxiosConfig({
+        'X-Plex-Token': userToken,
+        'Accept': 'application/json',
+      });
+      axiosConfig.params = {
+        'X-Plex-Container-Start': 0,
+        'X-Plex-Container-Size': limit,
+      };
+
+      const response = await axios.get(`${this.plexUrl}/library/onDeck`, axiosConfig);
+
+      return response.data?.MediaContainer?.Metadata || [];
+    } catch (error: any) {
+      logger.error('Failed to get on deck', {
+        error: error.message,
+        stack: error.stack,
       });
       throw error;
     }
