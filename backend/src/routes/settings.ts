@@ -1,3 +1,4 @@
+import { allowedPlexOrigin } from '../utils/plexOrigin';
 import { Router } from 'express';
 import crypto from 'crypto';
 import { DatabaseService } from '../models/database';
@@ -48,6 +49,15 @@ export const createSettingsRouter = (db: DatabaseService) => {
     try {
       const { plexUrl, plexToken, pathMappings, maxConcurrentTranscodes } = req.body;
 
+      const savedUrl = db.getSetting('plex_url');
+      const origin = allowedPlexOrigin(plexUrl || savedUrl, savedUrl);
+      if (plexUrl && !origin) {
+        return res.status(400).json({ error: 'Configure this server in PLEX_ALLOWED_ORIGINS first' });
+      }
+      if (savedUrl && origin && origin !== allowedPlexOrigin(savedUrl, savedUrl) && !plexToken) {
+        return res.status(400).json({ error: 'Enter the Plex token for the new server' });
+      }
+
       // Handle max concurrent transcodes
       if (maxConcurrentTranscodes !== undefined) {
         const val = parseInt(maxConcurrentTranscodes, 10);
@@ -59,8 +69,8 @@ export const createSettingsRouter = (db: DatabaseService) => {
         logger.info('Max concurrent transcodes updated', { value: val });
       }
 
-      if (plexUrl) {
-        db.setSetting('plex_url', plexUrl);
+      if (plexUrl && origin) {
+        db.setSetting('plex_url', origin);
       }
       if (plexToken) {
         db.setSetting('plex_token', plexToken);
@@ -78,7 +88,7 @@ export const createSettingsRouter = (db: DatabaseService) => {
 
       // Update Plex service connection and auto-fetch server identity
       if (plexUrl || plexToken) {
-        const url = plexUrl || db.getSetting('plex_url') || '';
+        const url = origin;
         const token = plexToken || db.getSetting('plex_token') || '';
 
         if (url && token) {
@@ -118,14 +128,14 @@ export const createSettingsRouter = (db: DatabaseService) => {
     try {
       const { plexUrl, plexToken } = req.body;
 
-      // If URL and token provided in request, test those; otherwise test saved settings
-      if (plexUrl && plexToken) {
-        const isConnected = await plexService.testConnectionWithCredentials(plexUrl, plexToken);
-        return res.json({ connected: isConnected });
-      } else {
-        const isConnected = await plexService.testConnection();
-        return res.json({ connected: isConnected });
-      }
+      const savedUrl = db.getSetting('plex_url');
+      const origin = allowedPlexOrigin(plexUrl || savedUrl, savedUrl);
+      if (!origin) return res.status(400).json({ connected: false, error: 'Check PLEX_ALLOWED_ORIGINS' });
+      const sameServer = origin === allowedPlexOrigin(savedUrl, savedUrl);
+      const token = plexToken || (sameServer && db.getSetting('plex_token'));
+      if (!token) return res.status(400).json({ connected: false, error: 'Plex token required' });
+      const connected = await plexService.testConnectionWithCredentials(origin, token);
+      return res.json({ connected });
     } catch (error) {
       logger.error('Connection test failed', { error });
       return res.status(500).json({ error: 'Connection test failed', connected: false });

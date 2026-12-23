@@ -301,16 +301,14 @@ export const Settings: React.FC = () => {
                       <input
                         type="text"
                         className="input text-sm md:text-base"
-                        placeholder="http://127.0.0.1:32400"
+                        placeholder="http://plex:32400"
                         value={plexUrl}
                         onChange={(e) => setPlexUrl(e.target.value)}
                       />
                       <p className="text-xs md:text-sm text-gray-500 mt-1">
-                        The URL of your Plex Media Server. For local Docker containers, use:
-                        <br />
-                        • <code className="text-gray-400">http://127.0.0.1:32400</code> or <code className="text-gray-400">http://localhost:32400</code>
-                        <br />
-                        • <code className="text-gray-400">http://host.docker.internal:32400</code> (from Docker container)
+                        Enter your saved server or an origin listed in <code>PLEX_ALLOWED_ORIGINS</code>.
+                        The defaults are <code>http://plex:32400</code> and <code>http://localhost:32400</code>.
+                        Enter a new token when switching servers.
                       </p>
                     </div>
 

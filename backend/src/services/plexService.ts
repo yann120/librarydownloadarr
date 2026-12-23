@@ -1,3 +1,4 @@
+import { plexOrigin } from '../utils/plexOrigin';
 import axios from 'axios';
 import { parseString } from 'xml2js';
 import { logger } from '../utils/logger';
@@ -132,78 +133,13 @@ export class PlexService {
     };
   }
 
-  private parseConnectionDetails(urlOrHostname: string): { hostname: string; port: number; https: boolean } {
-    try {
-      if (urlOrHostname.startsWith('http://') || urlOrHostname.startsWith('https://')) {
-        const url = new URL(urlOrHostname);
-        const port = url.port ? parseInt(url.port) : (url.protocol === 'https:' ? 443 : 32400);
-        const https = url.protocol === 'https:';
-
-        logger.debug('Parsed connection details from URL', {
-          input: urlOrHostname,
-          hostname: url.hostname,
-          port: port,
-          https: https
-        });
-
-        return {
-          hostname: url.hostname,
-          port: port,
-          https: https
-        };
-      }
-
-      if (urlOrHostname.includes(':')) {
-        const [hostname, portStr] = urlOrHostname.split(':');
-        const port = parseInt(portStr) || 32400;
-        logger.debug('Parsed connection details from host:port', { hostname, port });
-        return { hostname, port, https: false };
-      }
-
-      logger.debug('Using hostname with default port', { hostname: urlOrHostname, port: 32400 });
-      return { hostname: urlOrHostname, port: 32400, https: false };
-    } catch (error) {
-      logger.warn('Failed to parse Plex URL, using defaults', { urlOrHostname, error });
-      return { hostname: urlOrHostname, port: 32400, https: false };
-    }
-  }
-
-  private initializeClient(urlOrHostname: string, _token: string): void {
-    const connectionDetails = this.parseConnectionDetails(urlOrHostname);
-    const protocol = connectionDetails.https ? 'https' : 'http';
-    this.plexUrl = `${protocol}://${connectionDetails.hostname}:${connectionDetails.port}`;
-
-    logger.debug('Plex connection initialized', {
-      hostname: connectionDetails.hostname,
-      port: connectionDetails.port,
-      https: connectionDetails.https
-    });
-  }
-
-  setServerConnection(urlOrHostname: string, token: string): void {
-    this.initializeClient(urlOrHostname, token);
-  }
-
-  async testConnection(): Promise<boolean> {
-    if (!this.plexUrl) {
-      return false;
-    }
-
-    try {
-      await axios.get(`${this.plexUrl}/`, this.getAxiosConfig());
-      return true;
-    } catch (error) {
-      logger.error('Failed to connect to Plex server', { error });
-      return false;
-    }
+  setServerConnection(urlOrHostname: string, _token: string): void {
+    this.plexUrl = plexOrigin(urlOrHostname);
   }
 
   async testConnectionWithCredentials(urlOrHostname: string, token: string): Promise<boolean> {
     try {
-      const connectionDetails = this.parseConnectionDetails(urlOrHostname);
-      const protocol = connectionDetails.https ? 'https' : 'http';
-      const url = `${protocol}://${connectionDetails.hostname}:${connectionDetails.port}`;
-
+      const url = plexOrigin(urlOrHostname);
       await axios.get(`${url}/`, this.getAxiosConfig({
         'X-Plex-Token': token,
       }));
@@ -583,8 +519,9 @@ export class PlexService {
       throw new Error('Plex server not configured');
     }
 
+    if (typeof ratingKey !== 'string' || !/^\d+$/.test(ratingKey)) throw new Error('Invalid rating key');
     try {
-      const response = await axios.get(`${this.plexUrl}/library/metadata/${ratingKey}`, this.getAxiosConfig({
+      const response = await axios.get(`${this.plexUrl}/library/metadata/${encodeURIComponent(ratingKey)}`, this.getAxiosConfig({
         'X-Plex-Token': userToken || '',
         'Accept': 'application/json',
       }));

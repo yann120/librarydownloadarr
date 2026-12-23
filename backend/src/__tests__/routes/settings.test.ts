@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { DatabaseService } from '../../models/database';
@@ -58,7 +58,10 @@ const mockedTranscode = vi.mocked(transcodeManager);
 let app: Express;
 let db: DatabaseService;
 
+afterEach(() => vi.unstubAllEnvs());
+
 beforeEach(() => {
+  vi.stubEnv('PLEX_ALLOWED_ORIGINS', 'http://test:32400,http://newplex:32400,http://localhost:32400,http://plex:32400');
   ({ app, db } = createTestApp());
   vi.clearAllMocks();
   mockedTranscode.getMaxConcurrent.mockReturnValue(2);
@@ -191,7 +194,9 @@ describe('PUT /api/settings', () => {
 describe('POST /api/settings/test-connection', () => {
   it('tests saved connection', async () => {
     const { token } = await createAdminAndToken(db);
-    mockedPlex.testConnection.mockResolvedValue(true);
+    db.setSetting('plex_url', 'http://saved:32400');
+    db.setSetting('plex_token', 'saved-token');
+    mockedPlex.testConnectionWithCredentials.mockResolvedValue(true);
 
     const res = await request(app)
       .post('/api/settings/test-connection')
@@ -199,6 +204,31 @@ describe('POST /api/settings/test-connection', () => {
       .send({});
     expect(res.status).toBe(200);
     expect(res.body.connected).toBe(true);
+  });
+
+  it('rejects unapproved servers before saving settings or sending credentials', async () => {
+    const { token } = await createAdminAndToken(db);
+    db.setSetting('plex_url', 'http://saved:32400');
+    db.setSetting('plex_token', 'saved-token');
+    const auth = `Bearer ${token}`;
+    const body = { plexUrl: 'http://unlisted:32400', plexToken: 'new-token' };
+    await request(app).put('/api/settings').set('Authorization', auth).send(body).expect(400);
+    await request(app).post('/api/settings/test-connection').set('Authorization', auth).send(body).expect(400);
+    expect(db.getSetting('plex_url')).toBe('http://saved:32400');
+    expect(db.getSetting('plex_token')).toBe('saved-token');
+    expect(mockedPlex.testConnectionWithCredentials).not.toHaveBeenCalled();
+    expect(mockedPlex.getServerIdentity).not.toHaveBeenCalled();
+  });
+
+  it('requires a new token when switching to another approved server', async () => {
+    const { token } = await createAdminAndToken(db);
+    db.setSetting('plex_url', 'http://saved:32400');
+    db.setSetting('plex_token', 'saved-token');
+    const body = { plexUrl: 'http://newplex:32400' };
+    await request(app).put('/api/settings').set('Authorization', `Bearer ${token}`).send(body).expect(400);
+    await request(app).post('/api/settings/test-connection')
+      .set('Authorization', `Bearer ${token}`).send(body).expect(400);
+    expect(mockedPlex.testConnectionWithCredentials).not.toHaveBeenCalled();
   });
 
   it('tests provided credentials', async () => {

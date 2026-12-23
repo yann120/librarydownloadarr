@@ -91,7 +91,7 @@ app.get('/api/health', (_req, res) => {
   return res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// Worker routes WITHOUT rate limiting (must come before rate limiter)
+// Completion uploads have their own limit so polling does not consume their quota.
 app.use('/api/worker', createWorkerRouter(db));
 
 // Apply rate limiter to all OTHER /api/ routes

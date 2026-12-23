@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -14,23 +15,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
   const router = Router();
   const workerAuth = createWorkerAuthMiddleware(db);
 
-  // Configure multer for file uploads to transcode directory
-  const storage = multer.diskStorage({
-    destination: (_req, _file, cb) => {
-      const cacheDir = transcodeManager.getCacheDir();
-      if (!fs.existsSync(cacheDir)) {
-        fs.mkdirSync(cacheDir, { recursive: true });
-      }
-      cb(null, cacheDir);
-    },
-    filename: (_req, _file, cb) => {
-      cb(null, `worker-${randomUUID()}.tmp`);
-    },
-  });
-  const upload = multer({
-    storage,
-    limits: { fileSize: 50 * 1024 * 1024 * 1024 }, // 50GB max upload
-  });
+  const uploadLimit = rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false });
 
   // POST /api/worker/register - Worker announces itself
   router.post('/register', workerAuth, (req: WorkerAuthRequest, res) => {
@@ -222,86 +207,69 @@ export const createWorkerRouter = (db: DatabaseService) => {
   });
 
   // POST /api/worker/jobs/:jobId/complete - Upload completed transcode
-  router.post('/jobs/:jobId/complete', workerAuth, upload.single('file'), (req: WorkerAuthRequest, res) => {
-    try {
-      const { jobId } = req.params;
-      const workerId = req.workerId;
-
-      // UPDATE HEARTBEAT IMMEDIATELY to prevent stale detection during upload
-      if (workerId) {
-        const worker = db.getWorker(workerId);
-        if (worker) {
-          db.updateWorkerHeartbeat(workerId, worker.activeJobs);
-        }
-      }
-
-      const job = db.getTranscodeJob(jobId);
-      if (!job) {
-        // Clean up uploaded file
-        if (req.file) {
-          try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-        }
-        return res.status(404).json({ error: 'Job not found' });
-      }
-
-      if (job.status === 'cancelled') {
-        // Clean up uploaded file
-        if (req.file) {
-          try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-        }
-        return res.status(410).json({ error: 'Job was cancelled' });
-      }
-
-      if (!workerId || job.workerId !== workerId) {
-        if (req.file) {
-          try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-        }
-        return res.status(403).json({ error: 'Job not assigned to this worker' });
-      }
-
-      if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded' });
-      }
-
-      const validationError = validateTranscodeOutput(req.file.path, 0);
-      if (validationError) {
-        fs.unlinkSync(req.file.path);
-        return res.status(422).json({ error: validationError });
-      }
-
-      // Rename file to match expected naming convention
-      const cacheKey = transcodeManager.getCacheKey(job.ratingKey, job.resolutionId);
-      const finalPath = path.join(transcodeManager.getCacheDir(), `${cacheKey}-${Date.now()}.mp4`);
-
-      try {
-        fs.renameSync(req.file.path, finalPath);
-      } catch {
-        // If rename fails (cross-device), copy and delete
-        fs.copyFileSync(req.file.path, finalPath);
-        fs.unlinkSync(req.file.path);
-      }
-
-      const fileSize = fs.statSync(finalPath).size;
-
-      // Update job as completed
-      transcodeManager.handleWorkerJobComplete(jobId, finalPath, fileSize);
-
-      logger.info('Worker completed transcode', {
-        jobId,
-        workerId,
-        fileSize,
-        title: job.mediaTitle,
-      });
-
-      return res.json({ status: 'completed' });
-    } catch (error) {
-      logger.error('Failed to complete job', { error });
-      // Clean up uploaded file on error
-      if (req.file) {
-        try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-      }
-      return res.status(500).json({ error: 'Failed to complete job' });
+  router.post('/jobs/:jobId/complete', uploadLimit, workerAuth, (req: WorkerAuthRequest, res, next) => {
+    const { jobId } = req.params;
+    const workerId = req.workerId;
+    const job = db.getTranscodeJob(jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found' });
+    if (!workerId || job.workerId !== workerId) {
+      return res.status(403).json({ error: 'Job not assigned to this worker' });
     }
+    if (job.status !== 'transcoding') {
+      return res.status(409).json({ error: 'Job is no longer active' });
+    }
+
+    const worker = db.getWorker(workerId);
+    if (worker) db.updateWorkerHeartbeat(workerId, worker.activeJobs);
+
+    const cacheDir = transcodeManager.getCacheDir();
+    const uploadId = randomUUID();
+    const filename = `worker-${uploadId}.tmp`;
+    const storage = multer.diskStorage({
+      destination: cacheDir,
+      filename: (_req, _file, cb) => cb(null, filename),
+    });
+    const upload = multer({
+      storage,
+      limits: { fileSize: 50 * 1024 * 1024 * 1024, files: 1, fields: 0 },
+    });
+
+    return upload.single('file')(req, res, error => {
+      if (error) return next(error);
+      if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+
+      const tempPath = path.join(cacheDir, filename);
+      const finalPath = path.join(cacheDir, `worker-${uploadId}.mp4`);
+      let cleanupPath: string | undefined = tempPath;
+      try {
+        // The job can be cancelled or reassigned during a long upload.
+        const current = db.getTranscodeJob(jobId);
+        if (current?.status !== 'transcoding' || current.workerId !== workerId ||
+            current.assignedAt !== job.assignedAt) {
+          return res.status(409).json({ error: 'Job assignment changed' });
+        }
+
+        const validationError = validateTranscodeOutput(tempPath, 0);
+        if (validationError) return res.status(422).json({ error: validationError });
+
+        fs.renameSync(tempPath, finalPath);
+        cleanupPath = finalPath;
+        transcodeManager.handleWorkerJobComplete(jobId, finalPath, req.file.size);
+        cleanupPath = undefined;
+        return res.json({ status: 'completed' });
+      } catch (error) {
+        logger.error('Failed to complete job', { error });
+        return res.status(500).json({ error: 'Failed to complete job' });
+      } finally {
+        if (cleanupPath) {
+          try {
+            fs.rmSync(cleanupPath, { force: true });
+          } catch (error) {
+            logger.warn('Failed to clean up worker upload', { error });
+          }
+        }
+      }
+    });
   });
 
   // POST /api/worker/jobs/:jobId/error - Report transcoding failure

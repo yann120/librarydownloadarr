@@ -1,4 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { transcodeManager } from '../../services/transcodeManager';
 import request from 'supertest';
 import { createTestApp } from '../helpers/app-factory';
 import { createAdminAndToken } from '../helpers/auth-helpers';
@@ -39,6 +43,38 @@ beforeEach(async () => {
 });
 
 describe('Worker API Routes', () => {
+  it('checks assignment before writing and removes invalid uploads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lda-worker-'));
+    const cache = vi.spyOn(transcodeManager, 'getCacheDir').mockReturnValue(dir);
+    try {
+      db.createWorker({ id: 'one', name: 'one' });
+      const job = db.createTranscodeJob({
+        userId: 'owner', ratingKey: '100', resolutionId: '720p', resolutionHeight: 720,
+        resolutionLabel: '720p', maxBitrate: 4000, mediaTitle: 'Movie', mediaType: 'movie', filename: 'film.mp4',
+      });
+      db.claimTranscodeJobForWorker('one');
+      const upload = (id: string) => request(app).post(`/api/worker/jobs/${job.id}/complete`)
+        .set('Authorization', `Bearer ${workerKey}`).set('X-Worker-Id', id)
+        .attach('file', Buffer.from('invalid'), 'sample.mp4');
+      await upload('two').expect(403);
+      expect(cache).not.toHaveBeenCalled();
+      await upload('one').expect(422);
+      expect(readdirSync(dir)).toEqual([]);
+      expect(db.getTranscodeJob(job.id)?.status).toBe('transcoding');
+    } finally {
+      cache.mockRestore();
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it('limits completion requests independently of polling', async () => {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await request(app).post('/api/worker/jobs/missing/complete').expect(401);
+    }
+    await request(app).post('/api/worker/jobs/missing/complete').expect(429);
+    await request(app).get('/api/worker/claim').expect(401);
+  });
+
   describe('POST /api/worker/register', () => {
     it('registers a worker successfully', async () => {
       const res = await request(app)

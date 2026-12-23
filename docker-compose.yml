@@ -12,6 +12,8 @@ services:
       # Database path (persisted to volume)
       - DATABASE_PATH=/app/data/librarydownloadarr.db
 
+      # Set your Plex server origin before first setup or when changing servers.
+      # - PLEX_ALLOWED_ORIGINS=http://192.168.1.10:32400
       # Security settings
       # CORS origin - set to your domain in production (e.g., https://library.yourdomain.com)
       # Leave empty to only allow same-origin requests (most secure)

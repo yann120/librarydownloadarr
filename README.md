@@ -210,6 +210,7 @@ Customize your deployment with environment variables:
 | `HARDWARE_ENCODING` | GPU encoding mode | `auto` | `vaapi`, `qsv`, `software` |
 | `CORS_ORIGIN` | Allowed CORS origin | (same-origin) | `https://library.example.com` |
 | `ADMIN_LOGIN_ENABLED` | Enable admin password login | `true` | `false` (Plex OAuth only) |
+| `PLEX_ALLOWED_ORIGINS` | Comma-separated Plex origins permitted for setup and testing. The saved server remains available. Supply a fresh token when switching servers. | `http://plex:32400,http://localhost:32400` | `http://192.168.1.10:32400` |
 | `SECURE_COOKIES` | Require HTTPS for the thumbnail and download authentication cookie | `false` | `true` |
 
 ### Initial Setup
