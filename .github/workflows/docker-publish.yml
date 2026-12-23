@@ -33,9 +33,10 @@ jobs:
           cache: npm
           cache-dependency-path: ${{ matrix.project }}/package-lock.json
       - run: npm ci --no-audit
-      - run: npm run build
+      - if: matrix.project == 'frontend'
+        run: npm run build
       - if: matrix.project == 'backend'
-        run: node --test test/security.test.cjs
+        run: npm test
       - run: npm audit --audit-level=high
 
   codeql:
