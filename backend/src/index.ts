@@ -37,6 +37,10 @@ const limiter = rateLimit(config.rateLimit);
 app.use('/api/', limiter);
 
 // Body parsing
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

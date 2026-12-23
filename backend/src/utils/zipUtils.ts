@@ -2,18 +2,13 @@ import archiver from 'archiver';
 import { Response } from 'express';
 import axios from 'axios';
 import { logger } from './logger';
-import https from 'https';
 
 export interface ZipFileEntry {
+  token: string;
   url: string;          // Download URL from Plex
   filename: string;     // Filename to use inside the zip
   size?: number;        // Optional file size for progress tracking
 }
-
-// HTTPS agent that bypasses SSL certificate validation for local Plex servers
-const httpsAgent = new https.Agent({
-  rejectUnauthorized: false
-});
 
 /**
  * Creates a zip archive from multiple files and streams it to the response
@@ -109,7 +104,8 @@ export const createZipStream = async (
             method: 'GET',
             url: file.url,
             responseType: 'stream',
-            httpsAgent: httpsAgent
+            headers: { 'X-Plex-Token': file.token },
+            maxRedirects: 0,
           });
 
           // Add file stream to archive

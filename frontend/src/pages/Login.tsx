@@ -65,7 +65,7 @@ export const Login: React.FC = () => {
         attempts++;
 
         try {
-          const response = await api.authenticatePlexPin(pin.id);
+          const response = await api.authenticatePlexPin(pin.id, pin.state);
           clearInterval(pollInterval);
           setUser(response.user);
           setToken(response.token);

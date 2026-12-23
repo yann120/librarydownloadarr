@@ -1,6 +1,8 @@
-import { Router } from 'express';
+import { randomBytes } from 'node:crypto';
+import rateLimit from 'express-rate-limit';
+import { Router, Request, Response } from 'express';
 import bcrypt from 'bcrypt';
-import { DatabaseService } from '../models/database';
+import { DatabaseService, Session } from '../models/database';
 import { plexService } from '../services/plexService';
 import { logger } from '../utils/logger';
 import { AuthRequest, createAuthMiddleware } from '../middleware/auth';
@@ -8,6 +10,18 @@ import { AuthRequest, createAuthMiddleware } from '../middleware/auth';
 export const createAuthRouter = (db: DatabaseService) => {
   const router = Router();
   const authMiddleware = createAuthMiddleware(db);
+
+  const pending = new Map<number, { state: string; expires: number }>();
+  const loginLimit = rateLimit({ windowMs: 15 * 60_000, limit: 20, skipSuccessfulRequests: true });
+  const imagePath = '/api/media/thumb';
+  const setImageCookie = (req: Request, res: Response, session: Session) => {
+    res.cookie('lda_image', session.token, {
+      httpOnly: true, sameSite: 'strict', secure: req.secure || process.env.SECURE_COOKIES === 'true',
+      path: imagePath, expires: new Date(session.expiresAt),
+    });
+  };
+  router.use(['/setup', '/login', '/change-password'], loginLimit);
+  router.post('/plex/pin', rateLimit({ windowMs: 60_000, limit: 15 }));
 
   // Check if initial setup is required
   router.get('/setup/required', (_req, res) => {
@@ -24,12 +38,19 @@ export const createAuthRouter = (db: DatabaseService) => {
 
       const { username, password } = req.body;
 
-      if (!username || !password) {
+      if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
         return res.status(400).json({ error: 'Username and password are required' });
+      }
+
+      if (password.length < 12 || Buffer.byteLength(password) > 72) {
+        return res.status(400).json({ error: 'Use at least 12 characters and at most 72 bytes' });
       }
 
       // Hash password
       const passwordHash = await bcrypt.hash(password, 10);
+
+      // Recheck after the asynchronous password hash.
+      if (db.hasAdminUser()) return res.status(409).json({ error: 'Setup already completed' });
 
       // Create admin user (email is optional, use username@localhost as default)
       const adminUser = db.createAdminUser({
@@ -41,6 +62,7 @@ export const createAuthRouter = (db: DatabaseService) => {
 
       // Create session
       const session = db.createSession(adminUser.id);
+      setImageCookie(req, res, session);
 
       logger.info(`Initial admin setup completed for user: ${username}`);
 
@@ -65,7 +87,7 @@ export const createAuthRouter = (db: DatabaseService) => {
     try {
       const { username, password } = req.body;
 
-      if (!username || !password) {
+      if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
         return res.status(400).json({ error: 'Username and password are required' });
       }
 
@@ -79,8 +101,12 @@ export const createAuthRouter = (db: DatabaseService) => {
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
+      if (db.getAdminUserById(user.id)?.passwordHash !== user.passwordHash) {
+        return res.status(401).json({ error: 'Credentials changed' });
+      }
       db.updateAdminLastLogin(user.id);
       const session = db.createSession(user.id);
+      setImageCookie(req, res, session);
 
       logger.info(`User logged in: ${username}`);
 
@@ -102,8 +128,15 @@ export const createAuthRouter = (db: DatabaseService) => {
   // Plex OAuth: Generate PIN
   router.post('/plex/pin', async (_req, res) => {
     try {
+      for (const [id, entry] of pending) {
+        if (entry.expires <= Date.now()) pending.delete(id);
+      }
+      if (pending.size >= 1000) return res.sendStatus(429);
       const pin = await plexService.generatePin();
+      const state = randomBytes(32).toString('hex');
+      pending.set(pin.id, { state, expires: Date.now() + 180_000 });
       return res.json({
+        state,
         id: pin.id,
         code: pin.code,
         url: `https://app.plex.tv/auth#?clientID=${encodeURIComponent(
@@ -121,19 +154,19 @@ export const createAuthRouter = (db: DatabaseService) => {
   // Plex OAuth: Check PIN and authenticate
   router.post('/plex/authenticate', async (req, res) => {
     try {
-      const { pinId } = req.body;
-
-      if (!pinId) {
-        return res.status(400).json({ error: 'PIN ID is required' });
+      const { pinId, state } = req.body;
+      const entry = pending.get(pinId);
+      if (!entry || entry.state !== state || entry.expires <= Date.now()) {
+        return res.status(403).json({ error: 'Invalid or expired Plex login' });
       }
-
-      logger.debug('Checking Plex PIN', { pinId });
 
       const authResponse = await plexService.checkPin(pinId);
       if (!authResponse) {
         return res.status(400).json({ error: 'PIN not yet authorized' });
       }
 
+      if (pending.get(pinId) !== entry || entry.expires <= Date.now()) return res.sendStatus(403);
+      pending.delete(pinId);
       logger.debug('Plex PIN authorized', { username: authResponse.user.username });
 
       // SECURITY: Validate user has access to admin's configured Plex server
@@ -181,7 +214,7 @@ export const createAuthRouter = (db: DatabaseService) => {
       }
 
       // Create or update plex user (no serverUrl stored - always use admin's)
-      const plexUser = db.createOrUpdatePlexUser({
+      const plexUser = db.signInPlexUser({
         username: authResponse.user.username,
         email: authResponse.user.email,
         plexToken: userToken,
@@ -190,6 +223,7 @@ export const createAuthRouter = (db: DatabaseService) => {
 
       // Create session
       const session = db.createSession(plexUser.id);
+      setImageCookie(req, res, session);
 
       logger.info(`Plex user authenticated: ${plexUser.username}`);
 
@@ -214,13 +248,15 @@ export const createAuthRouter = (db: DatabaseService) => {
 
   // Get current user
   router.get('/me', authMiddleware, (req: AuthRequest, res) => {
-    return res.json({ user: req.user });
+    const { id, username, isAdmin } = req.user!;
+    return res.json({ user: { id, username, isAdmin } });
   });
 
   // Logout
   router.post('/logout', authMiddleware, (req: AuthRequest, res) => {
     try {
       if (req.authSession?.token) {
+        res.clearCookie('lda_image', { path: imagePath });
         db.deleteSession(req.authSession.token);
       }
       return res.json({ message: 'Logged out successfully' });
@@ -235,12 +271,12 @@ export const createAuthRouter = (db: DatabaseService) => {
     try {
       const { currentPassword, newPassword } = req.body;
 
-      if (!currentPassword || !newPassword) {
+      if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
         return res.status(400).json({ error: 'Current password and new password are required' });
       }
 
-      if (newPassword.length < 6) {
-        return res.status(400).json({ error: 'New password must be at least 6 characters long' });
+      if (newPassword.length < 12 || Buffer.byteLength(newPassword) > 72) {
+        return res.status(400).json({ error: 'New password must be at least 12 characters long and at most 72 bytes' });
       }
 
       // Only admin users (those with password_hash) can change passwords
@@ -260,8 +296,10 @@ export const createAuthRouter = (db: DatabaseService) => {
       const newPasswordHash = await bcrypt.hash(newPassword, 10);
 
       // Update password in database
+      if (db.getAdminUserById(user.id)?.passwordHash !== user.passwordHash) return res.sendStatus(409);
       db.updateAdminPassword(user.id, newPasswordHash);
 
+      res.clearCookie('lda_image', { path: imagePath });
       logger.info(`Password changed for admin user: ${user.username}`);
 
       return res.json({ message: 'Password changed successfully' });

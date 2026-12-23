@@ -61,6 +61,19 @@ Before installing, ensure you have:
 - ✅ **Plex Media Server** running and accessible
 - ✅ **Plex Account** with access to your server
 
+### Prepare persistent directories on Linux
+
+The container runs as UID and GID `1000`. Run the following in the directory where you will run Docker Compose or Docker Run:
+
+```bash
+mkdir -p data logs
+sudo chown -R 1000:1000 data logs
+```
+
+For an existing installation, stop the container and back up the mounted data before running these commands. Use the actual host mount paths if they differ. Start the new image and check `/api/health`. Restarting after the upgrade requires users to sign in again.
+
+A Plex account recovers its old download history on sign-in when Plex returns the same access token stored for that account. If Plex has rotated the token, previous entries remain visible in the administrator's download history.
+
 ### Method 1: Docker Compose (Recommended)
 
 This is the easiest method for most users. Create a `docker-compose.yml` file:
@@ -140,6 +153,7 @@ Customize your deployment with environment variables:
 | `LOG_LEVEL` | Logging verbosity | `info` | `debug`, `warn`, `error` |
 | `DATABASE_PATH` | SQLite database location | `/app/data/librarydownloadarr.db` | `/data/db.sqlite` |
 | `TZ` | Timezone for logs and dates | `America/New_York` | `Europe/London`, `Asia/Tokyo` |
+| `SECURE_COOKIES` | Require HTTPS for the thumbnail authentication cookie | `false` | `true` |
 
 ### Initial Setup
 
@@ -152,6 +166,7 @@ Customize your deployment with environment variables:
 3. **Configure Plex Connection** (Settings page):
    - **Plex Server URL**: Your Plex server address (e.g., `http://192.168.1.100:32400`)
    - **Plex Token**: Your Plex authentication token ([How to find your token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/))
+   - For HTTPS, use a hostname that matches the Plex certificate. If you use a private CA, mount its PEM file into the app container and set `NODE_EXTRA_CA_CERTS` to that path.
    - Click **Test Connection** to verify
    - Server details (Machine ID and Name) are fetched automatically
 
@@ -161,7 +176,7 @@ Customize your deployment with environment variables:
 
 ### Reverse Proxy Setup (Production)
 
-For production deployments, use a reverse proxy with HTTPS:
+For production deployments, use a reverse proxy with HTTPS. Set `SECURE_COOKIES=true` when the proxy terminates HTTPS.
 
 #### Nginx Example
 
