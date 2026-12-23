@@ -43,11 +43,12 @@ services:
       # - /path/to/your/media:/mnt/media:ro
       # Then in Settings, add a path mapping: /media → /mnt/media
     # GPU access for hardware encoding (Intel QSV / AMD VAAPI)
-    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - "44"    # video group
-      - "993"   # render group
+    # Enable on Linux with the GIDs reported by stat -c '%g' /dev/dri/*.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "993"
     networks:
       - librarydownloadarr
 

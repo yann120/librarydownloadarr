@@ -3,7 +3,6 @@ import { Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
-import https from 'https';
 import { logger } from '../utils/logger';
 import { DatabaseService, TranscodeJob } from '../models/database';
 import { plexService } from './plexService';
@@ -15,37 +14,21 @@ const DEFAULT_MAX_CONCURRENT = parseInt(process.env.MAX_CONCURRENT_TRANSCODES ||
 const STALE_WORKER_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes (increased to allow slow uploads)
 const HARDWARE_ENCODING = process.env.HARDWARE_ENCODING || 'auto'; // auto, vaapi, qsv, software
 
-// SECURITY: Validate that a path is safe (no path traversal)
-function isPathSafe(filePath: string): boolean {
-  // Normalize the path to resolve any .. or . components
-  const normalizedPath = path.normalize(filePath);
+export function resolveMediaFile(file: string, mapping: { plexPath: string; localPath: string }): string | undefined {
+  if (!path.isAbsolute(file) || !path.isAbsolute(mapping.plexPath) || !path.isAbsolute(mapping.localPath)) return;
+  const relative = path.relative(mapping.plexPath, file);
+  if (!relative || relative === '..' || relative.startsWith('../')) return;
 
-  // Check for path traversal attempts
-  if (normalizedPath.includes('..')) {
-    return false;
+  try {
+    const root = fs.realpathSync(mapping.localPath);
+    const candidate = fs.realpathSync(path.join(root, relative));
+    const resolved = path.relative(root, candidate);
+    if (resolved === '..' || resolved.startsWith('../')) return;
+    return fs.statSync(candidate).isFile() ? candidate : undefined;
+  } catch {
+    // An unavailable mount falls back to streaming from Plex.
+    return;
   }
-
-  // Check for null bytes (used in path traversal attacks)
-  if (filePath.includes('\0')) {
-    return false;
-  }
-
-  return true;
-}
-
-// SECURITY: Validate that a local path is within allowed path mappings
-function isPathWithinMappings(localPath: string, pathMappings: Array<{ plexPath: string; localPath: string }>): boolean {
-  const normalizedLocalPath = path.normalize(localPath);
-
-  for (const mapping of pathMappings) {
-    const normalizedMappingPath = path.normalize(mapping.localPath);
-    // Check if the local path starts with the mapping's local path
-    if (normalizedLocalPath.startsWith(normalizedMappingPath)) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 // Text-based subtitle codecs that can be converted to mov_text (MP4 text subtitles)
@@ -61,6 +44,7 @@ const TEXT_SUBTITLE_CODECS = new Set([
 function getTextSubtitleStreams(inputPath: string): number[] {
   try {
     const result = spawnSync('ffprobe', [
+      '-protocol_whitelist', 'file',
       '-v', 'quiet',
       '-print_format', 'json',
       '-show_streams',
@@ -109,6 +93,7 @@ export function validateTranscodeOutput(outputPath: string, expectedDurationSeco
   // Probe the output with ffprobe
   try {
     const result = spawnSync('ffprobe', [
+      '-protocol_whitelist', 'file',
       '-v', 'quiet',
       '-print_format', 'json',
       '-show_streams',
@@ -143,18 +128,10 @@ export function validateTranscodeOutput(outputPath: string, expectedDurationSeco
 
     return null; // Valid
   } catch (err) {
-    logger.warn('ffprobe validation failed, allowing file through', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    // If ffprobe itself fails, don't block — the file might still be playable
-    return null;
+    logger.warn('ffprobe validation failed', { error: err });
+    return 'Unable to verify transcoded file';
   }
 }
-
-// HTTPS agent that bypasses SSL certificate validation for local Plex servers
-const httpsAgent = new https.Agent({
-  rejectUnauthorized: false
-});
 
 // Hardware encoding detection
 let detectedHardwareEncoder: string | null = null;
@@ -683,57 +660,26 @@ class TranscodeManager {
 
         // Try to map Plex path to local path
         for (const mapping of pathMappings) {
-          if (plexFilePath.startsWith(mapping.plexPath)) {
-            const localFilePath = plexFilePath.replace(mapping.plexPath, mapping.localPath);
-
-            // SECURITY: Validate the path is safe (no path traversal)
-            if (!isPathSafe(localFilePath)) {
-              logger.warn('Path traversal attempt detected in local file path', {
-                jobId: job.id,
-                plexPath: plexFilePath,
-                localPath: localFilePath,
-              });
-              continue;
-            }
-
-            // SECURITY: Validate path is within allowed mappings
-            if (!isPathWithinMappings(localFilePath, pathMappings)) {
-              logger.warn('Local file path is not within allowed path mappings', {
-                jobId: job.id,
-                localPath: localFilePath,
-              });
-              continue;
-            }
-
-            if (fs.existsSync(localFilePath)) {
-              inputPath = localFilePath;
-              useLocalFile = true;
-              logger.info('Using local file access', {
-                jobId: job.id,
-                plexPath: plexFilePath,
-                localPath: localFilePath,
-              });
-              break;
-            } else {
-              logger.warn('Local file not found, falling back to HTTP download', {
-                jobId: job.id,
-                localPath: localFilePath,
-              });
-            }
+          const localFile = resolveMediaFile(plexFilePath, mapping);
+          if (localFile) {
+            inputPath = localFile;
+            useLocalFile = true;
+            break;
           }
         }
       }
 
       // If no local file access, download via HTTP
       if (!useLocalFile) {
-        const downloadUrl = plexService.getDirectDownloadUrl(partKey, token);
+        const downloadUrl = plexService.getDownloadUrl(partKey);
         logger.info('Downloading source file via HTTP', { jobId: job.id, title: job.mediaTitle });
 
         const plexResponse = await axios({
           method: 'GET',
           url: downloadUrl,
           responseType: 'stream',
-          httpsAgent,
+          maxRedirects: 0,
+          headers: { 'X-Plex-Token': token },
         });
 
         // Write to temp file
@@ -777,7 +723,7 @@ class TranscodeManager {
           '-hwaccel', 'vaapi',
           '-hwaccel_device', '/dev/dri/renderD128',
           '-hwaccel_output_format', 'vaapi',
-          '-i', inputPath,
+          '-protocol_whitelist', 'file', '-i', inputPath,
           '-map', '0:v:0',           // Map first video stream
           '-map', '0:a?',            // Map all audio streams (optional)
           ...subtitleMapArgs,         // Map text subtitle streams
@@ -808,7 +754,7 @@ class TranscodeManager {
           '-hwaccel', 'qsv',
           '-hwaccel_output_format', 'qsv',
           '-extra_hw_frames', '64',
-          '-i', inputPath,
+          '-protocol_whitelist', 'file', '-i', inputPath,
           '-map', '0:v:0',           // Map first video stream
           '-map', '0:a?',            // Map all audio streams (optional)
           ...subtitleMapArgs,         // Map text subtitle streams
@@ -834,7 +780,7 @@ class TranscodeManager {
       } else {
         // Software encoding (libx264)
         ffmpegArgs = [
-          '-i', inputPath,
+          '-protocol_whitelist', 'file', '-i', inputPath,
           '-map', '0:v:0',           // Map first video stream
           '-map', '0:a?',            // Map all audio streams (optional)
           ...subtitleMapArgs,         // Map text subtitle streams

@@ -8,6 +8,11 @@ export const logger = winston.createLogger({
     winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
     winston.format.errors({ stack: true }),
     winston.format.splat(),
+    winston.format((info) => {
+      // Avoid serializing Axios request headers and credentials.
+      if (info.error instanceof Error) info.error = info.error.name;
+      return info;
+    })(),
     winston.format.json()
   ),
   defaultMeta: { service: 'librarydownloadarr' },

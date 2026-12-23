@@ -162,8 +162,7 @@ export const MediaDetail: React.FC = () => {
     if (!resolution.isOriginal) {
       // If transcode is already completed, download directly
       if (resolution.transcodeStatus === 'completed' && resolution.transcodeJobId) {
-        const token = localStorage.getItem('token');
-        const url = `${api.getTranscodeJobDownloadUrl(resolution.transcodeJobId)}?token=${encodeURIComponent(token || '')}`;
+        const url = api.getTranscodeJobDownloadUrl(resolution.transcodeJobId);
 
         // Use iframe to trigger download (avoids buffering large files in memory)
         const iframe = document.createElement('iframe');

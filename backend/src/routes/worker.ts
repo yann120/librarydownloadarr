@@ -1,16 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import axios from 'axios';
-import https from 'https';
 import { DatabaseService } from '../models/database';
 import { logger } from '../utils/logger';
 import { WorkerAuthRequest, createWorkerAuthMiddleware } from '../middleware/workerAuth';
-import { transcodeManager } from '../services/transcodeManager';
+import { transcodeManager, validateTranscodeOutput } from '../services/transcodeManager';
 import { plexService } from '../services/plexService';
-
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
 
 export const createWorkerRouter = (db: DatabaseService) => {
   const router = Router();
@@ -25,10 +23,8 @@ export const createWorkerRouter = (db: DatabaseService) => {
       }
       cb(null, cacheDir);
     },
-    filename: (_req, file, cb) => {
-      // Use a unique name to avoid collisions
-      const uniqueSuffix = `${Date.now()}-worker`;
-      cb(null, `${uniqueSuffix}-${file.originalname}`);
+    filename: (_req, _file, cb) => {
+      cb(null, `worker-${randomUUID()}.tmp`);
     },
   });
   const upload = multer({
@@ -83,13 +79,15 @@ export const createWorkerRouter = (db: DatabaseService) => {
 
       // Resolve metadata server-side so we don't leak the Plex token to workers
       const plexToken = db.getSetting('plex_token');
-      if (!plexToken) {
+      const serverUrl = db.getSetting('plex_url');
+      if (!serverUrl || !plexToken) {
         db.resetStaleWorkerJob(job.id);
         return res.status(500).json({ error: 'Plex server not configured' });
       }
 
       let durationSeconds = 0;
       try {
+        plexService.setServerConnection(serverUrl, plexToken);
         const metadata = await plexService.getMediaMetadata(job.ratingKey, plexToken);
         durationSeconds = (metadata.duration || 0) / 1000;
       } catch (err) {
@@ -134,7 +132,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
         return res.status(404).json({ error: 'Job not found' });
       }
 
-      if (job.workerId !== workerId) {
+      if (!workerId || job.workerId !== workerId) {
         return res.status(403).json({ error: 'Job not assigned to this worker' });
       }
 
@@ -144,6 +142,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
         return res.status(500).json({ error: 'Plex server not configured' });
       }
 
+      plexService.setServerConnection(serverUrl, plexToken);
       // Resolve part key from Plex metadata
       const metadata = await plexService.getMediaMetadata(job.ratingKey, plexToken);
       const partKey = metadata.Media?.[0]?.Part?.[0]?.key;
@@ -152,20 +151,21 @@ export const createWorkerRouter = (db: DatabaseService) => {
       }
 
       // Stream the file from Plex to the worker
-      const downloadUrl = `${serverUrl}${partKey}?download=1&X-Plex-Token=${plexToken}`;
+      const downloadUrl = plexService.getDownloadUrl(partKey);
       const plexResponse = await axios({
         method: 'GET',
         url: downloadUrl,
         responseType: 'stream',
-        httpsAgent,
+        maxRedirects: 0,
+        headers: { 'X-Plex-Token': plexToken },
       });
 
       // Forward content headers
       if (plexResponse.headers['content-length']) {
-        res.setHeader('Content-Length', plexResponse.headers['content-length']);
+        res.setHeader('Content-Length', String(plexResponse.headers['content-length']));
       }
       if (plexResponse.headers['content-type']) {
-        res.setHeader('Content-Type', plexResponse.headers['content-type']);
+        res.setHeader('Content-Type', String(plexResponse.headers['content-type']));
       }
 
       plexResponse.data.pipe(res);
@@ -197,7 +197,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
       }
 
       // Verify this worker owns the job
-      if (job.workerId !== workerId) {
+      if (!workerId || job.workerId !== workerId) {
         return res.status(403).json({ error: 'Job not assigned to this worker' });
       }
 
@@ -252,7 +252,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
         return res.status(410).json({ error: 'Job was cancelled' });
       }
 
-      if (job.workerId !== workerId) {
+      if (!workerId || job.workerId !== workerId) {
         if (req.file) {
           try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
         }
@@ -261,6 +261,12 @@ export const createWorkerRouter = (db: DatabaseService) => {
 
       if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded' });
+      }
+
+      const validationError = validateTranscodeOutput(req.file.path, 0);
+      if (validationError) {
+        fs.unlinkSync(req.file.path);
+        return res.status(422).json({ error: validationError });
       }
 
       // Rename file to match expected naming convention
@@ -310,7 +316,7 @@ export const createWorkerRouter = (db: DatabaseService) => {
         return res.status(404).json({ error: 'Job not found' });
       }
 
-      if (job.workerId !== workerId) {
+      if (!workerId || job.workerId !== workerId) {
         return res.status(403).json({ error: 'Job not assigned to this worker' });
       }
 

@@ -168,12 +168,18 @@ describe('GET /api/transcodes/:jobId', () => {
     expect(res.body.job.id).toBe('job1');
   });
 
-  it('allows viewing completed jobs from other users (shareable)', async () => {
+  it('checks Plex permissions before sharing a completed file', async () => {
     const { token } = createPlexUserAndToken(db);
+    setupPlexSettings();
     mockedTranscode.getJob.mockReturnValue({
-      id: 'job1', userId: 'other-user', status: 'completed', mediaTitle: 'Movie',
+      id: 'job1', userId: 'other-user', status: 'completed', ratingKey: '100',
     } as any);
+    mockedPlex.getMediaMetadata.mockResolvedValue({ ...MOCK_METADATA_MOVIE, allowSync: 'false' } as any);
+    await request(app).get('/api/transcodes/job1/download')
+      .set('Authorization', `Bearer ${token}`).expect(403);
+    expect(mockedTranscode.streamCompletedJob).not.toHaveBeenCalled();
 
+    mockedPlex.getMediaMetadata.mockResolvedValue(MOCK_METADATA_MOVIE as any);
     const res = await request(app)
       .get('/api/transcodes/job1')
       .set('Authorization', `Bearer ${token}`);
@@ -279,6 +285,14 @@ describe('POST /api/transcodes', () => {
 });
 
 describe('POST /api/transcodes/batch', () => {
+  it('rejects invalid keys before queueing any item', async () => {
+    const { token } = await createAdminAndToken(db);
+    await request(app).post('/api/transcodes/batch')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ ratingKeys: ['100', '../101'], resolutionId: '720p' }).expect(400);
+    expect(mockedTranscode.queueTranscode).not.toHaveBeenCalled();
+  });
+
   it('admin queues multiple transcodes', async () => {
     const { user, token } = await createAdminAndToken(db);
     setupPlexSettings();

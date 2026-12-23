@@ -1,7 +1,7 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
-import crypto from 'crypto';
 import { logger } from '../utils/logger';
 
 export interface User {
@@ -15,6 +15,8 @@ export interface User {
   createdAt: number;
   lastLogin?: number;
 }
+
+type PlexUserInput = Omit<User, 'id' | 'createdAt' | 'isAdmin'>;
 
 export interface AdminUser {
   id: string;
@@ -97,6 +99,8 @@ export class DatabaseService {
     // WAL requires shared memory files that may not work with bind mounts
     this.db.pragma('journal_mode = DELETE');
     this.initializeTables();
+    // Invalidate pre-upgrade bearer tokens stored in clear text.
+    this.db.prepare("DELETE FROM sessions WHERE token NOT LIKE 'sha256:%'").run();
     logger.info(`Database initialized at ${dbPath}`);
   }
 
@@ -358,22 +362,50 @@ export class DatabaseService {
 
   updateAdminPassword(id: string, passwordHash: string): void {
     const stmt = this.db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?');
-    stmt.run(passwordHash, id);
+    this.db.transaction(() => {
+      stmt.run(passwordHash, id);
+      this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    })();
   }
 
   // Plex user operations
-  createOrUpdatePlexUser(plexUser: Omit<User, 'id' | 'createdAt' | 'isAdmin'>): User {
-    // First check by plex_id
-    let existing = this.getPlexUserByPlexId(plexUser.plexId!);
+  signInPlexUser(plexUser: PlexUserInput & { plexId: string; plexToken: string }): User {
+    return this.db.transaction(() => {
+      // Old versions used the numeric PIN ID. Only a token verified during sign-in can link those rows.
+      const legacyUsers = this.db.prepare(`
+        SELECT id FROM plex_users
+        WHERE plex_token = ? AND is_admin = 0
+          AND plex_id <> '' AND plex_id NOT GLOB '*[^0-9]*'
+        ORDER BY created_at, id
+      `).all(plexUser.plexToken) as { id: string }[];
 
-    // If not found by plex_id, check by username (handles managed users with different plex_ids)
-    if (!existing) {
-      existing = this.getPlexUserByUsername(plexUser.username);
-    }
+      if (!this.getPlexUserByPlexId(plexUser.plexId)) {
+        const firstLegacyUser = legacyUsers.shift();
+        if (firstLegacyUser) {
+          this.db.prepare('UPDATE plex_users SET plex_id = ? WHERE id = ?')
+            .run(plexUser.plexId, firstLegacyUser.id);
+        }
+      }
+
+      const user = this.createOrUpdatePlexUser(plexUser);
+      for (const legacyUser of legacyUsers) {
+        this.db.prepare('UPDATE download_logs SET user_id = ? WHERE user_id = ?').run(user.id, legacyUser.id);
+        this.db.prepare('UPDATE transcode_jobs SET user_id = ? WHERE user_id = ?').run(user.id, legacyUser.id);
+        this.db.prepare('UPDATE OR IGNORE transcode_job_requesters SET user_id = ? WHERE user_id = ?')
+          .run(user.id, legacyUser.id);
+        this.db.prepare('DELETE FROM transcode_job_requesters WHERE user_id = ?').run(legacyUser.id);
+        this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(legacyUser.id);
+        this.db.prepare('DELETE FROM plex_users WHERE id = ?').run(legacyUser.id);
+      }
+      return user;
+    }).immediate();
+  }
+
+  createOrUpdatePlexUser(plexUser: PlexUserInput): User {
+    const existing = this.getPlexUserByPlexId(plexUser.plexId!);
 
     if (existing) {
       // SECURITY: No longer store serverUrl - always use admin's configured server
-      // Update by id to handle both plex_id match and username match cases
       const stmt = this.db.prepare(`
         UPDATE plex_users
         SET username = ?, email = ?, plex_token = ?, plex_id = ?, server_url = NULL, last_login = ?
@@ -424,20 +456,20 @@ export class DatabaseService {
       INSERT INTO sessions (id, user_id, token, expires_at, created_at)
       VALUES (?, ?, ?, ?, ?)
     `);
-    stmt.run(id, userId, token, expiresAt, createdAt);
+    stmt.run(id, userId, this.digest(token), expiresAt, createdAt);
 
     return { id, userId, token, expiresAt, createdAt };
   }
 
   getSessionByToken(token: string): Session | undefined {
     const stmt = this.db.prepare('SELECT * FROM sessions WHERE token = ? AND expires_at > ?');
-    const row = stmt.get(token, Date.now()) as any;
-    return row ? this.mapSession(row) : undefined;
+    const row = stmt.get(this.digest(token), Date.now()) as any;
+    return row ? this.mapSession(row, token) : undefined;
   }
 
   deleteSession(token: string): void {
     const stmt = this.db.prepare('DELETE FROM sessions WHERE token = ?');
-    stmt.run(token);
+    stmt.run(this.digest(token));
   }
 
   cleanupExpiredSessions(): void {
@@ -454,7 +486,7 @@ export class DatabaseService {
     let result;
     if (exceptToken) {
       stmt = this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?');
-      result = stmt.run(userId, exceptToken);
+      result = stmt.run(userId, this.digest(exceptToken));
     } else {
       stmt = this.db.prepare('DELETE FROM sessions WHERE user_id = ?');
       result = stmt.run(userId);
@@ -602,16 +634,6 @@ export class DatabaseService {
   }
 
   getUserTranscodeJobs(userId: string): TranscodeJob[] {
-    // First, get the username for this user (handles both admin and plex users)
-    const userQuery = this.db.prepare(`
-      SELECT username FROM admin_users WHERE id = ?
-      UNION
-      SELECT username FROM plex_users WHERE id = ?
-    `);
-    const userResult = userQuery.get(userId, userId) as { username: string } | undefined;
-    const username = userResult?.username;
-
-    // Get transcodes owned by this user, same-username users, OR shared via requesters table
     const stmt = this.db.prepare(`
       SELECT tj.*,
              COALESCE(au.username, pu.username) as username,
@@ -620,7 +642,7 @@ export class DatabaseService {
       LEFT JOIN admin_users au ON tj.user_id = au.id
       LEFT JOIN plex_users pu ON tj.user_id = pu.id
       LEFT JOIN workers w ON tj.worker_id = w.id
-      WHERE (tj.user_id = ? OR COALESCE(au.username, pu.username) = ?
+      WHERE (tj.user_id = ?
              OR tj.id IN (SELECT job_id FROM transcode_job_requesters WHERE user_id = ?))
         AND (tj.expires_at IS NULL OR tj.expires_at > ? OR tj.status NOT IN ('completed', 'error', 'cancelled'))
       ORDER BY
@@ -634,7 +656,7 @@ export class DatabaseService {
         CASE WHEN tj.status = 'pending' THEN tj.queue_position END ASC,
         tj.created_at DESC
     `);
-    const rows = stmt.all(userId, username || '', userId, Date.now()) as any[];
+    const rows = stmt.all(userId, userId, Date.now()) as any[];
     return rows.map(row => this.mapTranscodeJob(row));
   }
 
@@ -1144,24 +1166,22 @@ export class DatabaseService {
     };
   }
 
-  private mapSession(row: any): Session {
+  private mapSession(row: any, token: string): Session {
     return {
       id: row.id,
       userId: row.user_id,
-      token: row.token,
+      token,
       expiresAt: row.expires_at,
       createdAt: row.created_at,
     };
   }
 
   private generateId(): string {
-    // Use cryptographically secure random bytes for ID generation
-    return `${Date.now()}-${crypto.randomBytes(12).toString('hex')}`;
+    return randomUUID();
   }
 
   private generateToken(): string {
-    // Use cryptographically secure random bytes for session tokens (32 bytes = 256 bits)
-    return crypto.randomBytes(32).toString('hex');
+    return randomBytes(32).toString('hex');
   }
 
   // Failed login attempts (brute force protection)
@@ -1351,6 +1371,10 @@ export class DatabaseService {
       ip: row.ip,
       details: row.details ? JSON.parse(row.details) : undefined,
     }));
+  }
+
+  private digest(token: string): string {
+    return 'sha256:' + createHash('sha256').update(token).digest('hex');
   }
 
   close(): void {

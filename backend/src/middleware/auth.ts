@@ -19,10 +19,11 @@ export interface AuthRequest extends Request {
 export const createAuthMiddleware = (db: DatabaseService) => {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
     try {
-      // Check Authorization header first, then query parameter (for direct downloads)
       const authHeader = req.headers.authorization;
-      const queryToken = req.query.token as string | undefined;
-      const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : queryToken || null;
+      const isFileRequest = req.method === 'GET' &&
+        (/^\/thumb\/\d+$/.test(req.path) || req.path.endsWith('/download'));
+      const cookie = isFileRequest && req.headers.cookie?.match(/(?:^|;\s*)lda_file=([a-f0-9]{64})(?:;|$)/);
+      const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : cookie && cookie[1];
 
       if (!token) {
         return res.status(401).json({ error: 'No token provided' });

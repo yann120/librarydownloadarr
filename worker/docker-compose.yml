@@ -3,7 +3,7 @@
 # Paste the WORKER_KEY from Settings > Distributed Workers > Worker API Key
 services:
   worker:
-    image: ghcr.io/jasonn9538/librarydownloadarr-worker:latest
+    image: ghcr.io/yann120/librarydownloadarr-worker:latest
     environment:
       SERVER_URL: http://192.168.1.100:5069
       WORKER_KEY: paste-your-worker-key-here

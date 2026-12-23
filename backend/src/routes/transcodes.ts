@@ -7,8 +7,10 @@ import { AuthRequest, createAuthMiddleware } from '../middleware/auth';
 
 // Validate that a ratingKey is a numeric string (Plex uses integer IDs)
 function isValidRatingKey(key: string): boolean {
-  return /^\d+$/.test(key);
+  return typeof key === 'string' && /^\d+$/.test(key);
 }
+
+const downloadDisabled = (value: unknown) => ['false', '0'].includes(String(value).toLowerCase());
 
 export const createTranscodesRouter = (db: DatabaseService) => {
   const router = Router();
@@ -53,6 +55,19 @@ export const createTranscodesRouter = (db: DatabaseService) => {
     };
   };
 
+  async function canDownload(req: AuthRequest, ratingKey: string): Promise<boolean> {
+    if (req.user?.isAdmin) return true;
+    const { token, serverUrl } = getUserCredentials(req);
+    if (!token || !serverUrl || !isValidRatingKey(ratingKey)) return false;
+    try {
+      plexService.setServerConnection(serverUrl, token);
+      const metadata = await plexService.getMediaMetadata(ratingKey, token);
+      return !!metadata.Media?.length && !downloadDisabled(metadata.allowSync);
+    } catch {
+      return false;
+    }
+  }
+
   // Get user's transcode jobs
   router.get('/', authMiddleware, async (req: AuthRequest, res) => {
     try {
@@ -65,8 +80,9 @@ export const createTranscodesRouter = (db: DatabaseService) => {
   });
 
   // Get all available completed transcodes (for "show all" toggle - legacy)
-  router.get('/available', authMiddleware, async (_req: AuthRequest, res) => {
+  router.get('/available', authMiddleware, async (req: AuthRequest, res) => {
     try {
+      if (!req.user?.isAdmin) return res.json({ jobs: transcodeManager.getUserJobs(req.user!.id) });
       const jobs = transcodeManager.getAllAvailableTranscodes();
       return res.json({ jobs });
     } catch (error) {
@@ -76,8 +92,9 @@ export const createTranscodesRouter = (db: DatabaseService) => {
   });
 
   // Get all transcodes (pending, transcoding, completed) for "show all" view
-  router.get('/all', authMiddleware, async (_req: AuthRequest, res) => {
+  router.get('/all', authMiddleware, async (req: AuthRequest, res) => {
     try {
+      if (!req.user?.isAdmin) return res.json({ jobs: transcodeManager.getUserJobs(req.user!.id) });
       const jobs = transcodeManager.getAllTranscodes();
       return res.json({ jobs });
     } catch (error) {
@@ -101,6 +118,7 @@ export const createTranscodesRouter = (db: DatabaseService) => {
   router.get('/media/:ratingKey', authMiddleware, async (req: AuthRequest, res) => {
     try {
       const { ratingKey } = req.params;
+      if (!await canDownload(req, ratingKey)) return res.status(403).json({ error: 'Access denied' });
       const jobs = db.getAvailableTranscodesForMedia(ratingKey);
       return res.json({ jobs });
     } catch (error) {
@@ -122,7 +140,7 @@ export const createTranscodesRouter = (db: DatabaseService) => {
       // Only allow users to see their own jobs (unless admin)
       if (job.userId !== req.user!.id && !req.user?.isAdmin) {
         // Allow viewing if it's a completed job (shareable)
-        if (job.status !== 'completed') {
+        if (job.status !== 'completed' || !await canDownload(req, job.ratingKey)) {
           return res.status(403).json({ error: 'Access denied' });
         }
       }
@@ -184,11 +202,7 @@ export const createTranscodesRouter = (db: DatabaseService) => {
         : resolutionPreset.maxVideoBitrate;
 
       // Check download permission
-      const isExplicitlyDisabled = metadata.allowSync === false ||
-                                   metadata.allowSync === 0 ||
-                                   metadata.allowSync === '0';
-
-      if (isExplicitlyDisabled && !req.user?.isAdmin) {
+      if (downloadDisabled(metadata.allowSync) && !req.user?.isAdmin) {
         return res.status(403).json({
           error: 'Download not allowed. The server administrator has disabled downloads for your account.'
         });
@@ -258,6 +272,9 @@ export const createTranscodesRouter = (db: DatabaseService) => {
 
       if (!Array.isArray(ratingKeys) || ratingKeys.length === 0) {
         return res.status(400).json({ error: 'ratingKeys array is required' });
+      }
+      if (!ratingKeys.every(isValidRatingKey)) {
+        return res.status(400).json({ error: 'Invalid rating key' });
       }
       if (ratingKeys.length > 100) {
         return res.status(400).json({ error: 'Maximum 100 items per batch' });
@@ -426,8 +443,9 @@ export const createTranscodesRouter = (db: DatabaseService) => {
         return res.status(400).json({ error: 'Job is not completed yet' });
       }
 
-      // Completed jobs are shareable — any authenticated user can download,
-      // consistent with the GET /:jobId view policy for completed jobs.
+      if (!await canDownload(req, job.ratingKey)) {
+        return res.status(403).json({ error: 'Download not allowed' });
+      }
 
       // Log the download
       db.logDownload(

@@ -91,6 +91,12 @@ describe('POST /api/auth/plex/pin', () => {
   });
 });
 
+async function issuePin() {
+  mockedPlex.generatePin.mockResolvedValue(MOCK_PIN);
+  const { body } = await request(app).post('/api/auth/plex/pin').expect(200);
+  return { pinId: body.id, state: body.state };
+}
+
 describe('POST /api/auth/plex/authenticate', () => {
   it('returns 400 when pinId is missing', async () => {
     const res = await request(app)
@@ -105,7 +111,7 @@ describe('POST /api/auth/plex/authenticate', () => {
 
     const res = await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
     expect(res.status).toBe(400);
     expect(res.body.error).toContain('not yet authorized');
   });
@@ -122,7 +128,7 @@ describe('POST /api/auth/plex/authenticate', () => {
 
     const res = await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
     expect(res.status).toBe(403);
     expect(res.body.error).toContain('Access denied');
   });
@@ -142,7 +148,7 @@ describe('POST /api/auth/plex/authenticate', () => {
 
     const res = await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
     expect(res.status).toBe(200);
     expect(res.body.user.username).toBe(MOCK_AUTH_RESPONSE.user.username);
     expect(res.body.token).toBeDefined();
@@ -153,7 +159,7 @@ describe('POST /api/auth/plex/authenticate', () => {
 
     const res = await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
     expect(res.status).toBe(500);
     expect(res.body.error).toContain('not configured');
   });
@@ -172,7 +178,7 @@ describe('POST /api/auth/plex/authenticate', () => {
 
     await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
 
     // Verify user was created in database
     const plexUser = db.getPlexUserByPlexId(MOCK_AUTH_RESPONSE.user.uuid);
@@ -195,12 +201,12 @@ describe('POST /api/auth/plex/authenticate', () => {
     // First login
     await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
 
     // Second login
     const res = await request(app)
       .post('/api/auth/plex/authenticate')
-      .send({ pinId: 12345 });
+      .send(await issuePin());
     expect(res.status).toBe(200);
 
     // Should still be only one user

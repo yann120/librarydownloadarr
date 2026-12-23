@@ -127,7 +127,7 @@ describe('Thumbnail proxy SSRF prevention', () => {
     it(`rejects SSRF attempt: "${badPath}"`, async () => {
       const { token } = await createAdminAndToken(db);
       const res = await request(app)
-        .get(`/api/media/thumb/100?path=${encodeURIComponent(badPath)}&token=${token}`);
+        .get(`/api/media/thumb/100?path=${encodeURIComponent(badPath)}`).set('Authorization', `Bearer ${token}`);
       expect(res.status).toBe(400);
     });
   }
@@ -135,14 +135,14 @@ describe('Thumbnail proxy SSRF prevention', () => {
   it('rejects paths with null bytes', async () => {
     const { token } = await createAdminAndToken(db);
     const res = await request(app)
-      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/123/thumb\0/etc/passwd')}&token=${token}`);
+      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/123/thumb\0/etc/passwd')}`).set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(400);
   });
 
   it('rejects paths with directory traversal (..)', async () => {
     const { token } = await createAdminAndToken(db);
     const res = await request(app)
-      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/123/../../../etc/passwd')}&token=${token}`);
+      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/123/../../../etc/passwd')}`).set('Authorization', `Bearer ${token}`);
     expect(res.status).toBe(400);
   });
 
@@ -151,7 +151,7 @@ describe('Thumbnail proxy SSRF prevention', () => {
     db.setSetting('plex_url', 'http://localhost:32400');
     db.setSetting('plex_token', 'admin-plex-token');
     const res = await request(app)
-      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/12345/thumb/1234567890')}&token=${token}`);
+      .get(`/api/media/thumb/100?path=${encodeURIComponent('/library/metadata/12345/thumb/1234567890')}`).set('Authorization', `Bearer ${token}`);
     // Should not be 400 (validation passed; may be 500 from network error)
     expect(res.status).not.toBe(400);
   });

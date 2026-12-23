@@ -14,6 +14,7 @@ const TEXT_SUBTITLE_CODECS = new Set([
 function getTextSubtitleStreams(inputPath: string): number[] {
   try {
     const result = spawnSync('ffprobe', [
+      '-protocol_whitelist', 'file',
       '-v', 'quiet',
       '-print_format', 'json',
       '-show_streams',
@@ -60,6 +61,7 @@ export function validateTranscodeOutput(outputPath: string, expectedDurationSeco
 
   try {
     const result = spawnSync('ffprobe', [
+      '-protocol_whitelist', 'file',
       '-v', 'quiet',
       '-print_format', 'json',
       '-show_streams',
@@ -91,10 +93,8 @@ export function validateTranscodeOutput(outputPath: string, expectedDurationSeco
 
     return null;
   } catch (err) {
-    logger.warn('ffprobe validation failed, allowing file through', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
+    logger.warn('ffprobe validation failed', { error: err });
+    return 'Unable to verify transcoded file';
   }
 }
 
@@ -201,7 +201,7 @@ function buildFfmpegArgs(
     return [
       '-hwaccel', 'cuda',
       '-hwaccel_output_format', 'cuda',
-      '-i', inputPath,
+      '-protocol_whitelist', 'file', '-i', inputPath,
       '-map', '0:v:0',
       '-map', '0:a?',
       ...subtitleMapArgs,
@@ -222,7 +222,7 @@ function buildFfmpegArgs(
     return [
       '-init_hw_device', 'vaapi=va:/dev/dri/renderD128',
       '-filter_hw_device', 'va',
-      '-i', inputPath,
+      '-protocol_whitelist', 'file', '-i', inputPath,
       '-map', '0:v:0',
       '-map', '0:a?',
       ...subtitleMapArgs,
@@ -241,7 +241,7 @@ function buildFfmpegArgs(
     return [
       '-init_hw_device', 'qsv=qsv:hw',
       '-filter_hw_device', 'qsv',
-      '-i', inputPath,
+      '-protocol_whitelist', 'file', '-i', inputPath,
       '-map', '0:v:0',
       '-map', '0:a?',
       ...subtitleMapArgs,
@@ -258,7 +258,7 @@ function buildFfmpegArgs(
 
   // Software encoding (libx264)
   return [
-    '-i', inputPath,
+    '-protocol_whitelist', 'file', '-i', inputPath,
     '-map', '0:v:0',
     '-map', '0:a?',
     ...subtitleMapArgs,

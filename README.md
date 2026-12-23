@@ -68,6 +68,40 @@ Before installing, ensure you have:
 - ✅ **Plex Media Server** running and accessible
 - ✅ **Plex Account** with access to your server
 
+### Prepare persistent directories on Linux
+
+The container runs as UID and GID `1000`. Run the following in the directory where you will run Docker Compose or Docker Run:
+
+```bash
+mkdir -p data logs transcode
+sudo chown -R 1000:1000 data logs transcode
+```
+
+For an existing installation, stop the container and back up the mounted data before running these commands. Use the actual host mount paths if they differ. Start the new image and check `/api/health`. Restarting after the upgrade requires users to sign in again.
+
+A Plex account recovers its old download history on sign-in when Plex returns the same access token stored for that account. If Plex has rotated the token, previous entries remain visible in the administrator's download history.
+
+### Testing the Jason migration
+
+Build this branch locally with `docker build -t lda:jason-preview .`. The published
+`latest` tag follows main. Use an isolated copy of the stopped SQLite database,
+separate logs and an empty transcode directory. Bind the preview to localhost on
+a different port, mount media read-only and keep production workers disconnected.
+A copied queue may resume automatically. Finish pending jobs before copying.
+
+Keep local admin login enabled on the isolated instance. Verify the local account
+before testing Plex login. Older Jason versions used numeric PIN IDs. The new
+login checks the Plex profile UUID. An old Plex administrator must be verified
+and granted admin access again from the local account. Test that login in a
+second browser before disabling password login. Verify history, file downloads,
+ZIPs and a queued conversion with a shared Plex account.
+
+For GPU testing, pass /dev/dri and its actual supplementary group IDs. Check
+write access to /app/transcode and read access to /dev/dri/renderD128 as UID
+1000. Force the intended encoder for a test job and verify the resulting video
+and audio. Auto mode may fall back to software. For rollback, stop the preview
+and start the old image with the original volumes.
+
 ### Method 1: Docker Compose (Recommended)
 
 This is the easiest method for most users. Create a `docker-compose.yml` file:
@@ -75,7 +109,7 @@ This is the easiest method for most users. Create a `docker-compose.yml` file:
 ```yaml
 services:
   librarydownloadarr:
-    image: ghcr.io/jasonn9538/librarydownloadarr:latest
+    image: ghcr.io/yann120/librarydownloadarr:latest
     container_name: librarydownloadarr
     restart: unless-stopped
     ports:
@@ -101,12 +135,12 @@ services:
       - ./transcode:/app/transcode # Transcoded files (use fast storage)
       # Optional: Mount media for direct file access (faster transcoding)
       # - /path/to/your/media:/mnt/media:ro
-    # GPU access for hardware encoding (Intel/AMD)
-    devices:
-      - /dev/dri:/dev/dri
-    group_add:
-      - "44"    # video group
-      - "993"   # render group (may vary by system)
+    # Optional on Linux. Use the actual GIDs from stat -c '%g' /dev/dri/*.
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "44"
+    #   - "993"
     networks:
       - librarydownloadarr
 
@@ -145,7 +179,7 @@ docker run -d \
   -v $(pwd)/data:/app/data \
   -v $(pwd)/logs:/app/logs \
   -v $(pwd)/transcode:/app/transcode \
-  ghcr.io/jasonn9538/librarydownloadarr:latest
+  ghcr.io/yann120/librarydownloadarr:latest
 ```
 
 ### Method 3: Build from Source
@@ -154,7 +188,7 @@ If you want to build the image yourself:
 
 ```bash
 # Clone the repository
-git clone https://github.com/jasonn9538/LibraryDownloadarr.git
+git clone https://github.com/yann120/librarydownloadarr.git
 cd LibraryDownloadarr
 
 # Build and start with Docker Compose
@@ -176,6 +210,7 @@ Customize your deployment with environment variables:
 | `HARDWARE_ENCODING` | GPU encoding mode | `auto` | `vaapi`, `qsv`, `software` |
 | `CORS_ORIGIN` | Allowed CORS origin | (same-origin) | `https://library.example.com` |
 | `ADMIN_LOGIN_ENABLED` | Enable admin password login | `true` | `false` (Plex OAuth only) |
+| `SECURE_COOKIES` | Require HTTPS for the thumbnail and download authentication cookie | `false` | `true` |
 
 ### Initial Setup
 
@@ -188,6 +223,7 @@ Customize your deployment with environment variables:
 3. **Configure Plex Connection** (Settings page):
    - **Plex Server URL**: Your Plex server address (e.g., `http://192.168.1.100:32400`)
    - **Plex Token**: Your Plex authentication token ([How to find your token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/))
+   - For HTTPS, use a hostname that matches the Plex certificate. If you use a private CA, mount its PEM file into the app container and set `NODE_EXTRA_CA_CERTS` to that path.
    - Click **Test Connection** to verify
    - Server details (Machine ID and Name) are fetched automatically
 
@@ -208,7 +244,7 @@ Customize your deployment with environment variables:
 
 ### Reverse Proxy Setup (Production)
 
-For production deployments, use a reverse proxy with HTTPS:
+For production deployments, use a reverse proxy with HTTPS. Set `SECURE_COOKIES=true` when the proxy terminates HTTPS.
 
 #### Nginx Example
 
@@ -235,7 +271,7 @@ server {
 ```yaml
 services:
   librarydownloadarr:
-    image: ghcr.io/jasonn9538/librarydownloadarr:latest
+    image: ghcr.io/yann120/librarydownloadarr:latest
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.librarydownloadarr.rule=Host(`downloads.yourdomain.com`)"
@@ -361,7 +397,7 @@ Found a bug or have a feature request?
 
 1. **Fork the repository**
    ```bash
-   git fork https://github.com/jasonn9538/LibraryDownloadarr.git
+   git fork https://github.com/yann120/librarydownloadarr.git
    ```
 
 2. **Create a feature branch**
@@ -404,7 +440,7 @@ For local development:
 
 ```bash
 # Clone repository
-git clone https://github.com/jasonn9538/LibraryDownloadarr.git
+git clone https://github.com/yann120/librarydownloadarr.git
 cd LibraryDownloadarr
 
 # Backend (runs on port 5069)
@@ -527,7 +563,7 @@ npm run dev
 
 ## Support & Community
 
-- 💬 **Issues**: [GitHub Issues](https://github.com/jasonn9538/LibraryDownloadarr/issues)
+- 💬 **Issues**: [GitHub Issues](https://github.com/yann120/librarydownloadarr/issues)
 - 🐛 **Bug Reports**: Use the issue template on GitHub
 - 💡 **Feature Requests**: Open an issue with the "enhancement" label
 

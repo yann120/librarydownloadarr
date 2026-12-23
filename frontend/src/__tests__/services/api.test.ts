@@ -29,16 +29,16 @@ beforeEach(() => {
 
 describe('ApiClient URL builders', () => {
   describe('getDownloadUrl', () => {
-    it('builds download URL with token and encoded partKey', () => {
+    it('builds download URL with encoded partKey', () => {
       (localStorage.getItem as any).mockReturnValue('test-token');
       const url = api.getDownloadUrl('100', '/library/parts/1/file.mkv');
-      expect(url).toBe('/api/media/100/download?partKey=%2Flibrary%2Fparts%2F1%2Ffile.mkv&token=test-token');
+      expect(url).toBe('/api/media/100/download?partKey=%2Flibrary%2Fparts%2F1%2Ffile.mkv');
     });
 
     it('handles null token', () => {
       (localStorage.getItem as any).mockReturnValue(null);
       const url = api.getDownloadUrl('100', '/part');
-      expect(url).toContain('token=null');
+      expect(url).not.toContain('token=');
     });
 
     it('encodes special characters in partKey', () => {
@@ -68,28 +68,28 @@ describe('ApiClient URL builders', () => {
   });
 
   describe('getSeasonDownloadUrl', () => {
-    it('builds season download URL with token', () => {
+    it('builds season download URL without token', () => {
       (localStorage.getItem as any).mockReturnValue('my-token');
       const url = api.getSeasonDownloadUrl('300');
-      expect(url).toBe('/api/media/season/300/download?token=my-token');
+      expect(url).toBe('/api/media/season/300/download');
     });
   });
 
   describe('getAlbumDownloadUrl', () => {
-    it('builds album download URL with token', () => {
+    it('builds album download URL without token', () => {
       (localStorage.getItem as any).mockReturnValue('my-token');
       const url = api.getAlbumDownloadUrl('400');
-      expect(url).toBe('/api/media/album/400/download?token=my-token');
+      expect(url).toBe('/api/media/album/400/download');
     });
   });
 
   describe('getThumbnailUrl', () => {
-    it('builds thumbnail URL with encoded path and token', () => {
+    it('builds thumbnail URL with encoded path only', () => {
       (localStorage.getItem as any).mockReturnValue('my-token');
       const url = api.getThumbnailUrl('100', '/library/metadata/100/thumb/12345');
       expect(url).toContain('/api/media/thumb/100');
       expect(url).toContain('path=%2Flibrary%2Fmetadata%2F100%2Fthumb%2F12345');
-      expect(url).toContain('token=my-token');
+      expect(url).not.toContain('token=');
     });
   });
 });

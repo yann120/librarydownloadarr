@@ -67,8 +67,7 @@ export const Transcodes: React.FC = () => {
   };
 
   const handleDownload = async (job: TranscodeJob) => {
-    const token = localStorage.getItem('token');
-    const url = `${api.getTranscodeJobDownloadUrl(job.id)}?token=${encodeURIComponent(token || '')}`;
+    const url = api.getTranscodeJobDownloadUrl(job.id);
 
     const res = await fetch(url);
     if (!res.ok) {
@@ -329,7 +328,7 @@ export const Transcodes: React.FC = () => {
           <div className="max-w-4xl mx-auto">
             <div className="flex items-center justify-between mb-2">
               <h2 className="text-2xl md:text-3xl font-bold">Transcodes</h2>
-              <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
+              {user?.isAdmin && <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={showAll}
@@ -337,7 +336,7 @@ export const Transcodes: React.FC = () => {
                   className="rounded border-gray-600 bg-dark-200 text-primary-500 focus:ring-primary-500"
                 />
                 Show all users
-              </label>
+              </label>}
             </div>
             <p className="text-gray-400 mb-6">
               {showAll

@@ -6,7 +6,6 @@ import { transcodeManager } from '../services/transcodeManager';
 import { logger } from '../utils/logger';
 import { AuthRequest, createAuthMiddleware } from '../middleware/auth';
 import axios from 'axios';
-import https from 'https';
 import path from 'path';
 import { createZipStream, ZipFileEntry } from '../utils/zipUtils';
 
@@ -52,12 +51,7 @@ function setCachedHubs(token: string, data: any): void {
   }
 }
 
-// HTTPS agent that bypasses SSL certificate validation for local Plex servers
-// This is necessary when connecting to Plex servers with self-signed certificates
-// or when using local IPs with plex.direct certificates
-const httpsAgent = new https.Agent({
-  rejectUnauthorized: false
-});
+const downloadDisabled = (value: unknown) => ['false', '0'].includes(String(value).toLowerCase());
 
 // Build a Content-Disposition header value safe for non-ASCII filenames (RFC 5987)
 const buildContentDisposition = (filename: string): string => {
@@ -71,6 +65,12 @@ const buildContentDisposition = (filename: string): string => {
 export const createMediaRouter = (db: DatabaseService) => {
   const router = Router();
   const authMiddleware = createAuthMiddleware(db);
+  for (const name of ['ratingKey', 'seasonRatingKey', 'albumRatingKey']) {
+    router.param(name, (_req, res, next, value) => {
+      if (!/^\d+$/.test(value)) return res.sendStatus(400);
+      return next();
+    });
+  }
 
   // Validate ratingKey params to prevent injection
   router.param('ratingKey', (_req, res, next, value) => {
@@ -548,6 +548,9 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       const metadata = await plexService.getMediaMetadata(ratingKey, token);
 
+      const selectedPart = metadata.Media?.flatMap(media => media.Part || []).find(part => part.key === partKey);
+      if (!selectedPart) return res.status(403).json({ error: 'Part does not belong to this media' });
+
       // Log metadata for debugging permission issues
       logger.info('Download request metadata', {
         userId: req.user?.id,
@@ -565,9 +568,7 @@ export const createMediaRouter = (db: DatabaseService) => {
       // - Admin users: always allowed (they manage the server)
       // - Owned server users: allowSync undefined = allowed (no restriction)
       // - Shared server users: allowSync false/0 = explicitly disabled
-      const isExplicitlyDisabled = metadata.allowSync === false ||
-                                   metadata.allowSync === 0 ||
-                                   metadata.allowSync === '0';
+      const isExplicitlyDisabled = downloadDisabled(metadata.allowSync);
 
       if (isExplicitlyDisabled && !req.user?.isAdmin) {
         logger.warn('Download denied: user lacks download permission', {
@@ -600,7 +601,7 @@ export const createMediaRouter = (db: DatabaseService) => {
         }
       }
 
-      const downloadUrl = plexService.getDownloadUrl(partKey, token);
+      const downloadUrl = plexService.getDownloadUrl(selectedPart.key);
 
       // Stream the file through our server
       let response;
@@ -609,7 +610,8 @@ export const createMediaRouter = (db: DatabaseService) => {
           method: 'GET',
           url: downloadUrl,
           responseType: 'stream',
-          httpsAgent: httpsAgent,
+          headers: { 'X-Plex-Token': token },
+          maxRedirects: 0,
         });
       } catch (downloadError: any) {
         // If Plex returns 403, it means the user doesn't have download permission
@@ -633,7 +635,7 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       // Get file size from response headers (works for all media types)
       const fileSize = response.headers['content-length']
-        ? parseInt(response.headers['content-length'], 10)
+        ? parseInt(String(response.headers['content-length']), 10)
         : undefined;
 
       // Log the download with formatted title including library name and actual file size
@@ -646,9 +648,9 @@ export const createMediaRouter = (db: DatabaseService) => {
       );
 
       // Set headers for download
-      const filename = metadata.Media?.[0]?.Part?.[0]?.file.split('/').pop() || 'download';
+      const filename = selectedPart.file.split('/').pop() || 'download';
       res.setHeader('Content-Disposition', buildContentDisposition(filename));
-      res.setHeader('Content-Type', response.headers['content-type'] || 'application/octet-stream');
+      res.setHeader('Content-Type', String(response.headers['content-type'] || 'application/octet-stream'));
       if (fileSize) {
         res.setHeader('Content-Length', fileSize.toString());
       }
@@ -869,6 +871,9 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       // Get season metadata
       const seasonMetadata = await plexService.getMediaMetadata(seasonRatingKey, token);
+      if (!req.user?.isAdmin && downloadDisabled(seasonMetadata.allowSync)) {
+        return res.status(403).json({ error: 'Download not allowed' });
+      }
 
       // Get all episodes in the season
       const episodes = await plexService.getEpisodes(seasonRatingKey, token);
@@ -882,9 +887,7 @@ export const createMediaRouter = (db: DatabaseService) => {
       const isAdmin = req.user?.isAdmin;
       if (!isAdmin) {
         for (const episode of episodes) {
-          const isExplicitlyDisabled = episode.allowSync === false ||
-                                       episode.allowSync === 0 ||
-                                       episode.allowSync === '0';
+          const isExplicitlyDisabled = downloadDisabled(episode.allowSync);
           if (isExplicitlyDisabled) {
             logger.warn('Season download denied: user lacks download permission for at least one episode', {
               userId: req.user?.id,
@@ -906,13 +909,14 @@ export const createMediaRouter = (db: DatabaseService) => {
       for (const episode of episodes) {
         if (episode.Media?.[0]?.Part?.[0]) {
           const part = episode.Media[0].Part[0];
-          const downloadUrl = plexService.getDownloadUrl(part.key, token);
+          const downloadUrl = plexService.getDownloadUrl(part.key);
           // Use path.basename to ensure we only get the filename, not the full path
           const filename = path.basename(part.file) || `Episode_${episode.index}.${part.container}`;
           const size = part.size || 0;
 
           files.push({
             url: downloadUrl,
+            token,
             filename,
             size
           });
@@ -981,6 +985,9 @@ export const createMediaRouter = (db: DatabaseService) => {
 
       // Get album metadata
       const albumMetadata = await plexService.getMediaMetadata(albumRatingKey, token);
+      if (!req.user?.isAdmin && downloadDisabled(albumMetadata.allowSync)) {
+        return res.status(403).json({ error: 'Download not allowed' });
+      }
 
       // Get all tracks in the album
       const tracks = await plexService.getTracks(albumRatingKey, token);
@@ -994,9 +1001,7 @@ export const createMediaRouter = (db: DatabaseService) => {
       const isAdmin = req.user?.isAdmin;
       if (!isAdmin) {
         for (const track of tracks) {
-          const isExplicitlyDisabled = track.allowSync === false ||
-                                       track.allowSync === 0 ||
-                                       track.allowSync === '0';
+          const isExplicitlyDisabled = downloadDisabled(track.allowSync);
           if (isExplicitlyDisabled) {
             logger.warn('Album download denied: user lacks download permission for at least one track', {
               userId: req.user?.id,
@@ -1018,13 +1023,14 @@ export const createMediaRouter = (db: DatabaseService) => {
       for (const track of tracks) {
         if (track.Media?.[0]?.Part?.[0]) {
           const part = track.Media[0].Part[0];
-          const downloadUrl = plexService.getDownloadUrl(part.key, token);
+          const downloadUrl = plexService.getDownloadUrl(part.key);
           // Use path.basename to ensure we only get the filename, not the full path
           const filename = path.basename(part.file) || `Track_${track.index}.${part.container}`;
           const size = part.size || 0;
 
           files.push({
             url: downloadUrl,
+            token,
             filename,
             size
           });
@@ -1073,69 +1079,14 @@ export const createMediaRouter = (db: DatabaseService) => {
   });
 
   // Get thumbnail/poster proxy
-  // Support both Authorization header and query parameter token for image requests
-  router.get('/thumb/:ratingKey', async (req: AuthRequest, res) => {
+  // Support both Authorization header and scoped HttpOnly cookie for image requests
+  router.get('/thumb/:ratingKey', authMiddleware, async (req: AuthRequest, res) => {
     try {
-      const { path: thumbPath, token } = req.query;
-
-      if (!thumbPath || typeof thumbPath !== 'string') {
-        return res.status(400).json({ error: 'Thumbnail path is required' });
-      }
-
-      // SECURITY: Validate thumbnail path format to prevent SSRF
-      // Valid Plex paths look like /library/metadata/12345/thumb/1234567890
-      // or /photo/:/transcode?... or /library/sections/1/...
-      const validPathPatterns = [
-        /^\/library\/metadata\/\d+\/(thumb|art|banner|poster)/,
-        /^\/library\/sections\/\d+\//,
-        /^\/photo\/:\/transcode/,
-      ];
-
-      const isValidPath = validPathPatterns.some(pattern => pattern.test(thumbPath));
-      if (!isValidPath) {
-        logger.warn('Invalid thumbnail path requested', { path: thumbPath, ip: req.ip });
+      const { path } = req.query;
+      if (typeof path !== 'string' || !/^\/library\/metadata\/\d+\/(thumb|art|banner)(\/\d+)?$/.test(path)) {
         return res.status(400).json({ error: 'Invalid thumbnail path' });
       }
 
-      // SECURITY: Prevent path traversal
-      if (thumbPath.includes('..') || thumbPath.includes('\0')) {
-        logger.warn('Path traversal attempt in thumbnail proxy', { path: thumbPath, ip: req.ip });
-        return res.status(400).json({ error: 'Invalid thumbnail path' });
-      }
-
-      // Check authentication from query parameter first (for <img> tags), then from header
-      let user = req.user;
-      if (!user && token && typeof token === 'string') {
-        const session = db.getSessionByToken(token);
-        if (session) {
-          const adminUser = db.getAdminUserById(session.userId);
-          if (adminUser) {
-            user = {
-              id: adminUser.id,
-              username: adminUser.username,
-              isAdmin: adminUser.isAdmin,
-            };
-          } else {
-            const plexUser = db.getPlexUserById(session.userId);
-            if (plexUser) {
-              user = {
-                id: plexUser.id,
-                username: plexUser.username,
-                isAdmin: plexUser.isAdmin,
-                plexToken: plexUser.plexToken,
-                serverUrl: plexUser.serverUrl,
-              };
-            }
-          }
-        }
-      }
-
-      if (!user) {
-        return res.status(401).json({ error: 'No token provided' });
-      }
-
-      // Temporarily set req.user for getUserCredentials helper
-      req.user = user;
       const { token: plexToken, serverUrl, error: credError } = getUserCredentials(req);
 
       if (credError) {
@@ -1146,20 +1097,22 @@ export const createMediaRouter = (db: DatabaseService) => {
         return res.status(401).json({ error: 'Plex token required - configure in settings' });
       }
 
-      const thumbUrl = plexService.getThumbnailUrl(thumbPath, plexToken);
+      plexService.setServerConnection(serverUrl, plexToken);
+      const thumbUrl = plexService.getThumbnailUrl(path);
       const response = await axios({
         method: 'GET',
         url: thumbUrl,
         responseType: 'stream',
-        httpsAgent: httpsAgent,
+        headers: { 'X-Plex-Token': plexToken },
+        maxRedirects: 0,
       });
 
-      res.setHeader('Content-Type', response.headers['content-type'] || 'image/jpeg');
+      res.setHeader('Content-Type', String(response.headers['content-type'] || 'image/jpeg'));
       if (response.headers['content-length']) {
-        res.setHeader('Content-Length', response.headers['content-length']);
+        res.setHeader('Content-Length', String(response.headers['content-length']));
       }
       // Cache thumbnails aggressively — posters rarely change
-      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('Cache-Control', 'private, no-store');
 
       response.data.pipe(res);
       return;

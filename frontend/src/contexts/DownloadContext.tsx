@@ -65,22 +65,7 @@ export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) 
     setDownloads((prev) => [...prev, newDownload]);
 
     try {
-      // Determine the download URL
-      let downloadUrl: string;
-
-      if (partKey.startsWith('/api/')) {
-        // Already a full URL for bulk downloads (season/album zips)
-        // Add token if not already present
-        if (!partKey.includes('token=')) {
-          const token = localStorage.getItem('token');
-          downloadUrl = partKey + (partKey.includes('?') ? '&' : '?') + `token=${token}`;
-        } else {
-          downloadUrl = partKey;
-        }
-      } else {
-        // Regular direct file download - token is already included by api.getDownloadUrl
-        downloadUrl = api.getDownloadUrl(ratingKey, partKey);
-      }
+      const downloadUrl = partKey.startsWith('/api/') ? partKey : api.getDownloadUrl(ratingKey, partKey);
 
       // Use an invisible iframe to trigger the download
       // This lets the browser's download manager handle it properly

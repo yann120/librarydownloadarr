@@ -25,7 +25,7 @@ export const Login: React.FC = () => {
   }, []);
 
   // Poll for Plex auth completion
-  const startPolling = useCallback((pinId: number) => {
+  const startPolling = useCallback((pinId: number, state: string) => {
     setIsPlexLoading(true);
     setError('');
     let attempts = 0;
@@ -34,10 +34,10 @@ export const Login: React.FC = () => {
     pollRef.current = setInterval(async () => {
       attempts++;
       try {
-        const response = await api.authenticatePlexPin(pinId);
+        const response = await api.authenticatePlexPin(pinId, state);
         // Success — clean up and log in
         if (pollRef.current) clearInterval(pollRef.current);
-        localStorage.removeItem(PLEX_AUTH_KEY);
+        sessionStorage.removeItem(PLEX_AUTH_KEY);
         setUser(response.user);
         setToken(response.token);
         setIsPlexLoading(false);
@@ -45,14 +45,14 @@ export const Login: React.FC = () => {
       } catch (err: any) {
         if (err.response?.status === 403 || err.response?.status === 500) {
           if (pollRef.current) clearInterval(pollRef.current);
-          localStorage.removeItem(PLEX_AUTH_KEY);
+          sessionStorage.removeItem(PLEX_AUTH_KEY);
           setError(err.response?.data?.error || 'Authentication failed. Please try again.');
           setIsPlexLoading(false);
           return;
         }
         if (attempts >= maxAttempts) {
           if (pollRef.current) clearInterval(pollRef.current);
-          localStorage.removeItem(PLEX_AUTH_KEY);
+          sessionStorage.removeItem(PLEX_AUTH_KEY);
           setError('Plex authentication timed out. Please try again.');
           setIsPlexLoading(false);
         }
@@ -70,15 +70,15 @@ export const Login: React.FC = () => {
 
   // On mount: check for pending Plex auth (user was redirected back from Plex)
   useEffect(() => {
-    const pending = localStorage.getItem(PLEX_AUTH_KEY);
+    const pending = sessionStorage.getItem(PLEX_AUTH_KEY);
     if (pending) {
       try {
-        const { pinId } = JSON.parse(pending);
-        if (pinId) {
-          startPolling(pinId);
+        const { pinId, state } = JSON.parse(pending);
+        if (pinId && state) {
+          startPolling(pinId, state);
         }
       } catch {
-        localStorage.removeItem(PLEX_AUTH_KEY);
+        sessionStorage.removeItem(PLEX_AUTH_KEY);
       }
     }
   }, [startPolling]);
@@ -114,7 +114,7 @@ export const Login: React.FC = () => {
       const pin = await api.generatePlexPin();
 
       // Save PIN ID so we can resume after redirect
-      localStorage.setItem(PLEX_AUTH_KEY, JSON.stringify({ pinId: pin.id }));
+      sessionStorage.setItem(PLEX_AUTH_KEY, JSON.stringify({ pinId: pin.id, state: pin.state }));
 
       // Navigate current page to Plex auth — no popup needed
       // Plex will redirect back to /login after auth, where we resume polling

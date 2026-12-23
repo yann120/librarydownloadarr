@@ -72,8 +72,8 @@ class ApiClient {
     return response.data;
   }
 
-  async authenticatePlexPin(pinId: number): Promise<AuthResponse> {
-    const response = await this.client.post<AuthResponse>('/auth/plex/authenticate', { pinId });
+  async authenticatePlexPin(pinId: number, state: string): Promise<AuthResponse> {
+    const response = await this.client.post<AuthResponse>('/auth/plex/authenticate', { pinId, state });
     return response.data;
   }
 
@@ -198,8 +198,7 @@ class ApiClient {
   }
 
   getDownloadUrl(ratingKey: string, partKey: string): string {
-    const token = localStorage.getItem('token');
-    return `/api/media/${ratingKey}/download?partKey=${encodeURIComponent(partKey)}&token=${token}`;
+    return `/api/media/${ratingKey}/download?partKey=${encodeURIComponent(partKey)}`;
   }
 
   // Get available resolution options for a media item
@@ -256,18 +255,15 @@ class ApiClient {
   }
 
   getSeasonDownloadUrl(seasonRatingKey: string): string {
-    const token = localStorage.getItem('token');
-    return `/api/media/season/${seasonRatingKey}/download?token=${token}`;
+    return `/api/media/season/${seasonRatingKey}/download`;
   }
 
   getAlbumDownloadUrl(albumRatingKey: string): string {
-    const token = localStorage.getItem('token');
-    return `/api/media/album/${albumRatingKey}/download?token=${token}`;
+    return `/api/media/album/${albumRatingKey}/download`;
   }
 
   getThumbnailUrl(ratingKey: string, path: string): string {
-    const token = localStorage.getItem('token');
-    return `/api/media/thumb/${ratingKey}?path=${encodeURIComponent(path)}&token=${token}`;
+    return `/api/media/thumb/${ratingKey}?path=${encodeURIComponent(path)}`;
   }
 
   // Settings endpoints

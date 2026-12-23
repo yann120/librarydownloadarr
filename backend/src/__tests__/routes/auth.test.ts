@@ -167,11 +167,10 @@ describe('GET /api/auth/me', () => {
     expect(res.status).toBe(401);
   });
 
-  it('supports token via query parameter', async () => {
+  it('rejects token via query parameter', async () => {
     const { token } = await createAdminAndToken(db);
     const res = await request(app).get(`/api/auth/me?token=${token}`);
-    expect(res.status).toBe(200);
-    expect(res.body.user.username).toBe('admin');
+    expect(res.status).toBe(401);
   });
 
   it('returns Plex user details for Plex session', async () => {
@@ -285,10 +284,10 @@ describe('POST /api/auth/change-password', () => {
       .set('Authorization', `Bearer ${session2.token}`);
     expect(meRes.status).toBe(401);
 
-    // First session should still work
+    // Password changes also revoke the current session
     const meRes2 = await request(app)
       .get('/api/auth/me')
       .set('Authorization', `Bearer ${token}`);
-    expect(meRes2.status).toBe(200);
+    expect(meRes2.status).toBe(401);
   });
 });

@@ -79,13 +79,13 @@ export const Setup: React.FC = () => {
               <input
                 type="password"
                 required
-                minLength={6}
+                minLength={12}
                 className="input text-sm md:text-base"
                 placeholder="Choose a secure password"
                 value={formData.password}
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
               />
-              <p className="text-xs text-gray-500 mt-1">Minimum 6 characters</p>
+              <p className="text-xs text-gray-500 mt-1">12 characters minimum, 72 bytes maximum. Include uppercase, lowercase and a number.</p>
             </div>
 
             {error && (
